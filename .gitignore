@@ -33,4 +33,5 @@ mlflow/
 Thumbs.db
 .DS_Store
 
+.github
 .vscode
