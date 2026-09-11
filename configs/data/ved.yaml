@@ -1,0 +1,4 @@
+name: ved
+path: ${paths.data_dir}/VED/Data
+# 解压后的动态数据目录 (scripts/extract_ved.py 生成)
+dynamic_dir: ${paths.data_dir}/VED/DynamicData

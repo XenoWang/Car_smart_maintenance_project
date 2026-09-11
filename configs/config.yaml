@@ -1,0 +1,36 @@
+# 全局配置入口: 通过 defaults 挂载 data / model / policy 配置组
+# 命令行覆写示例: smart-maintenance train data=logistics model=survival
+defaults:
+  - data: vehicle_maintenance
+  - model: module_weights
+  - policy: base
+  - _self_
+
+seed: 42
+
+# 特征选择 (仅基于训练集, 防过拟合与冗余)
+features:
+  corr_threshold: 0.9   # 相关系数超过该值的冗余列只保留一个
+  min_variance: 1e-6    # 近零方差列直接剔除
+
+paths:
+  data_dir: ${oc.env:SM_DATA_DIR,data}
+  artifacts_dir: ${oc.env:SM_ARTIFACTS_DIR,outputs/artifacts}
+  reports_dir: outputs/reports
+
+experiment:
+  name: baseline
+  # true = 已存在模型时加载并增量训练 (warm_start 追加新树); false = 每次从零重训
+  resume: true
+  # 默认关闭; docker compose up mlflow 后用 --override mlflow_enabled=true 或设环境变量
+  mlflow_enabled: false
+  mlflow_tracking_uri: ${oc.env:MLFLOW_TRACKING_URI,http://127.0.0.1:5000}
+
+# 评估设置 (Scania APS 竞赛成本口径)
+evaluate:
+  tune_threshold: true   # 训练集 3 折 CV 上自动选择成本最优决策阈值
+  cost_fp: 10            # 不必要检查成本
+  cost_fn: 500           # 漏检故障成本
+
+logging:
+  level: INFO

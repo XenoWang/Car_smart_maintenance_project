@@ -1,0 +1,10 @@
+name: scania_aps
+train_path: ${paths.data_dir}/scania-aps/aps_failure_training_set.csv
+test_path: ${paths.data_dir}/scania-aps/aps_failure_test_set.csv
+target: class
+drop_columns: []
+missing_threshold: 0.5
+# Scania APS 竞赛成本矩阵: 不必要检查=10, 漏检故障=500
+cost:
+  fp: 10
+  fn: 500

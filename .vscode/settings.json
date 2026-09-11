@@ -1,0 +1,14 @@
+{
+  // 使用项目虚拟环境作为解释器
+  "python.defaultInterpreterPath": ".venv\\Scripts\\python.exe",
+  // src 布局: 让 Pylance 能解析 `import smart_maintenance`
+  "python.analysis.extraPaths": ["src"],
+  // 测试
+  "python.testing.pytestEnabled": true,
+  "python.testing.pytestArgs": ["tests"],
+  // 代码格式
+  "[python]": {
+    "editor.defaultFormatter": "charliermarsh.ruff",
+    "editor.formatOnSave": true
+  }
+}

@@ -1,0 +1,14 @@
+.venv
+venv
+data
+outputs
+reports
+mlflow
+notebooks
+.git
+__pycache__
+*.pyc
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage

@@ -1,0 +1,8 @@
+name: module_weights
+n_estimators: 300       # 每轮训练新增的树数量 (warm_start 追加)
+max_estimators: 2000    # 增强训练树数量上限
+max_depth: 12
+class_weight: balanced
+random_state: ${seed}
+split:
+  test_size: 0.2

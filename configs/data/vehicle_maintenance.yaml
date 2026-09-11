@@ -1,0 +1,7 @@
+name: vehicle_maintenance
+path: ${paths.data_dir}/vehicle-maintenance-data/vehicle_maintenance_data.csv
+target: Need_Maintenance
+# 训练时丢弃的时间/标识列
+drop_columns: [Last_Service_Date, Warranty_Expiry_Date]
+# 高缺失率列丢弃阈值
+missing_threshold: 0.5

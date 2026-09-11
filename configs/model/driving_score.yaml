@@ -1,0 +1,3 @@
+name: driving_score
+alpha: 1.0          # 岭回归正则强度
+random_state: ${seed}

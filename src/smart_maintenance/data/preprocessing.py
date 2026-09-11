@@ -1,0 +1,85 @@
+"""数据清洗与预处理: 缺失值 / 异常值 / 编码 / 通用建模矩阵构造."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import OneHotEncoder
+
+POSITIVE_LABELS = {"pos", "positive", "yes", "true", "1"}
+
+
+def report_missing(df: pd.DataFrame) -> pd.Series:
+    """各列缺失率 (降序)."""
+    return df.isna().mean().sort_values(ascending=False)
+
+
+def drop_high_missing(df: pd.DataFrame, threshold: float = 0.5) -> pd.DataFrame:
+    """剔除缺失率超过 threshold 的列."""
+    dropped = report_missing(df)
+    keep = dropped[dropped <= threshold].index
+    removed = set(df.columns) - set(keep)
+    if removed:
+        print(f"  [drop] 高缺失列 {len(removed)} 个: {sorted(removed)}")
+    return df.loc[:, keep]
+
+
+def clip_outliers_iqr(
+    df: pd.DataFrame, columns: list[str] | None = None, k: float = 3.0
+) -> pd.DataFrame:
+    """IQR 截断: 数值列超出 [Q1 - k·IQR, Q3 + k·IQR] 的值截断到边界."""
+    df = df.copy()
+    cols = columns or df.select_dtypes(include=[np.number]).columns.tolist()
+    for col in cols:
+        q1, q3 = df[col].quantile(0.25), df[col].quantile(0.75)
+        iqr = q3 - q1
+        if iqr > 0:
+            df[col] = df[col].clip(q1 - k * iqr, q3 + k * iqr)
+    return df
+
+
+def binarize_target(y: pd.Series) -> pd.Series:
+    """目标列二值化: 数值列直接转 int, 文本列按正类词表匹配."""
+    if pd.api.types.is_numeric_dtype(y):
+        return y.astype(int)
+    return y.astype(str).str.strip().str.lower().isin(POSITIVE_LABELS).astype(int)
+
+
+def build_model_matrix(
+    df: pd.DataFrame, numeric_cols: list[str], categorical_cols: list[str]
+) -> pd.DataFrame:
+    """构造模型输入矩阵: 数值列中位数填充, 类别列 one-hot (未知类别归零)."""
+    numeric = df[numeric_cols].copy() if numeric_cols else pd.DataFrame(index=df.index)
+    if not numeric.empty:
+        numeric[:] = SimpleImputer(strategy="median").fit_transform(numeric)
+
+    categorical = df[categorical_cols].copy() if categorical_cols else pd.DataFrame(index=df.index)
+    if not categorical.empty:
+        cat_imputed = categorical.fillna("missing")
+        encoder = OneHotEncoder(handle_unknown="ignore", sparse_output=False, dtype=float)
+        encoded = encoder.fit_transform(cat_imputed)
+        cat_df = pd.DataFrame(encoded, index=df.index, columns=encoder.get_feature_names_out())
+        return pd.concat([numeric, cat_df], axis=1)
+    return numeric
+
+
+def prepare_binary_dataset(
+    df: pd.DataFrame,
+    target: str,
+    drop_columns: list[str] | tuple[str, ...] = (),
+    missing_threshold: float = 0.5,
+) -> tuple[pd.DataFrame, pd.Series]:
+    """通用二分类准备: 剔除高缺失列/冗余列 → 分离目标 → 编码特征.
+
+    Returns:
+        (X, y): X 为数值+one-hot 的建模矩阵, y 为 0/1 目标.
+    """
+    df = drop_high_missing(df, threshold=missing_threshold)
+    df = df.drop(columns=[c for c in drop_columns if c in df.columns])
+    y = binarize_target(df[target])
+    X = df.drop(columns=[target])
+    numeric_cols = X.select_dtypes(include=[np.number]).columns.tolist()
+    categorical_cols = X.select_dtypes(exclude=[np.number]).columns.tolist()
+    X = build_model_matrix(X, numeric_cols, categorical_cols)
+    return X, y

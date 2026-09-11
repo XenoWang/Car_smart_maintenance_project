@@ -1,0 +1,3 @@
+# 本文件仅作兼容入口; 依赖的唯一事实来源是 pyproject.toml
+# 等价安装命令: pip install -e ".[dev,notebook,download]"
+-e .[dev,notebook,download]

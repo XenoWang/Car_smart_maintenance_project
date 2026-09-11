@@ -1,0 +1,3 @@
+name: survival
+penalizer: 0.1      # CoxPH 惩罚项
+random_state: ${seed}

@@ -1,0 +1,34 @@
+# 虚拟环境
+.venv/
+venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# 数据与产物 (原始数据不上传, 数据源说明见 data/README.md)
+data/*
+!data/README.md
+
+# 运行产物
+outputs/
+reports/
+mlflow/
+
+# 编辑器
+.idea/
+
+# Claude Code 会话状态
+.claude/
+
+# 系统
+Thumbs.db
+.DS_Store

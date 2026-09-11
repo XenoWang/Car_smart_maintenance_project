@@ -1,0 +1,7 @@
+name: logistics
+path: ${paths.data_dir}/logistics-vehicle-maintenance/logistics_dataset_with_maintenance_required.csv
+target: Maintenance_Required
+# 可选: 严重度分级目标 (Normal/Minor/Major), 供多分类建模使用
+severity_target: null
+drop_columns: []
+missing_threshold: 0.5

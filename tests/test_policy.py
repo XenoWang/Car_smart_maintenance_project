@@ -1,0 +1,74 @@
+"""推荐策略核心公式的单元测试."""
+
+from __future__ import annotations
+
+import pytest
+
+from smart_maintenance.recommend.policy import (
+    ModuleSchedule,
+    PolicyConfig,
+    adjustment_factor,
+    recommend,
+)
+
+POLICY = PolicyConfig()
+
+
+def test_gentle_driver_extends_interval() -> None:
+    """温和驾驶 (0.9 > 平均 0.5) 应延长周期."""
+    assert adjustment_factor(0.5, 0.9, 0.5) > 1.0
+
+
+def test_aggressive_driver_shortens_interval() -> None:
+    """激进驾驶应缩短周期."""
+    assert adjustment_factor(0.5, 0.1, 0.5) < 1.0
+
+
+def test_average_driver_unchanged() -> None:
+    assert adjustment_factor(0.5, 0.5, 0.5) == pytest.approx(1.0)
+
+
+def test_clamp_bounds() -> None:
+    """极端 β 也不得越界."""
+    assert adjustment_factor(10.0, 0.0, 0.5) == pytest.approx(0.7)
+    assert adjustment_factor(10.0, 1.0, 0.5) == pytest.approx(1.3)
+
+
+def test_safety_floor_never_extends() -> None:
+    """安全件: 无论多温和, 系数上限恒为 1.0."""
+    assert adjustment_factor(0.5, 1.0, 0.5, safety_floor=True) == pytest.approx(1.0)
+    assert adjustment_factor(0.5, 0.1, 0.5, safety_floor=True) < 1.0
+
+
+def test_invalid_score_raises() -> None:
+    with pytest.raises(ValueError):
+        adjustment_factor(0.5, 1.5, 0.5)
+    with pytest.raises(ValueError):
+        adjustment_factor(0.5, -0.1, 0.5)
+
+
+def test_due_by_km() -> None:
+    sched = ModuleSchedule("engine_oil", 10000, 12)
+    rec = recommend(sched, 0.5, POLICY, km_since_service=10000, months_since_service=0)
+    assert rec.due and rec.due_reason == "km"
+
+
+def test_due_by_months() -> None:
+    sched = ModuleSchedule("engine_oil", 10000, 12)
+    rec = recommend(sched, 0.5, POLICY, km_since_service=0, months_since_service=12)
+    assert rec.due and rec.due_reason == "months"
+
+
+def test_not_due() -> None:
+    sched = ModuleSchedule("engine_oil", 10000, 12)
+    rec = recommend(sched, 0.5, POLICY, km_since_service=1000, months_since_service=1)
+    assert not rec.due and rec.due_reason == ""
+
+
+def test_gentle_driver_extends_recommendation() -> None:
+    sched = ModuleSchedule("engine_oil", 10000, 12, beta=0.5)
+    gentle = recommend(sched, 0.9, POLICY, 0, 0)
+    aggressive = recommend(sched, 0.1, POLICY, 0, 0)
+    assert gentle.adjusted_interval_km > aggressive.adjusted_interval_km
+    assert gentle.adjusted_interval_km <= 13000  # 上限 1.3× 基准
+    assert aggressive.adjusted_interval_km >= 7000  # 下限 0.7× 基准

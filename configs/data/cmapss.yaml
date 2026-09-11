@@ -1,0 +1,4 @@
+name: cmapss
+path: ${paths.data_dir}/nasa-cmapss
+# 子集: FD001~FD004 (工况数与故障模式数递增)
+subset: FD001
