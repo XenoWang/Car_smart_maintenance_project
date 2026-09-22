@@ -1,3 +1,5 @@
+
+
 # smart-maintenance · 车辆智能保养周期推荐系统
 
 > 针对传统汽车保养周期「一刀切」导致**过度保养**或**保养不足**的痛点，
@@ -88,7 +90,7 @@ make test && make lint
 
 ```bash
 docker compose up -d mlflow        # 启动追踪服务 (http://localhost:5000)
-smart-maintenance train mlflow_enabled=true
+smart-maintenance train -o mlflow_enabled=true
 ```
 
 ## 📓 Notebook
