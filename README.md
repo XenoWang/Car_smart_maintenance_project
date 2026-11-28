@@ -1,31 +1,16 @@
 # smart-maintenance · 车辆智能保养周期推荐系统
 
-> 针对传统汽车保养周期「一刀切」导致**过度保养**或**保养不足**的痛点，
-> 构建从数据处理、特征工程、模型训练到推荐策略落地的**全链路个性化保养推荐系统**。
+首批交付面向二分类基线。APS 预测指定空气压力系统故障，其他表格任务沿用各自的二分类标签。车型、模块周期和真实保养费用待业务数据确认。独立的推荐接口仅生成手写规则演示表。
 
-## ✨ 核心亮点
+## 分类流程
 
-- **分层建模**：车型静态信息 → 随机森林训练各保养模块权重 `β_i`；OBD 驾驶行为数据 → 岭回归 0-1 标准化驾驶评分 `s`
-- **动态推荐策略**：`T_i = T_base,i × clamp(1 + β_i·(s − s̄), 0.7, 1.3)` 双端调节（驾驶优于平均则延长周期，劣于平均则缩短），里程/时间**双条件先到为准**，安全件（制动液、正时皮带）**硬上限不放松**
-- **成本敏感评估**：借鉴 Scania APS 竞赛成本矩阵（不必要检查 10 vs 漏检故障 500），历史回测对比固定基准周期的故障率与总成本
-- **模型持久化与增强训练**：模型产物落盘 `outputs/artifacts/`；再次训练时自动加载已有模型，通过 `warm_start` 在现有森林上追加新树（增量训练），并有树数量上限保护
-- **生产级工程化**：src 分层 + Hydra 配置 + Typer CLI + MLflow 实验追踪 + pytest/ruff/mypy + GitHub Actions CI + Docker
+1. 读取原始表。APS 保留官方训练和测试文件边界；其他任务按配置做分层留出。
+2. 缺失率筛选、中位数、类别词表和监督特征选择均从对应训练折拟合。APS 仅在训练集折外概率上选择阈值。公开测试集曾用于历史探索，复评须披露这段历史。
+3. APS 报告误报数、漏报数及官方成本 `10 × FP + 500 × FN`。其他任务按配置阈值（默认 0.5）只报两种错误数。
+4. 每次从零训练，在 `outputs/artifacts/classification/<数据集>/<实验>/<运行编号>/` 保存 `model.joblib`、`manifest.json` 和 `metrics.json`。清单记录训练和测试数据摘要、配置、输入列、保留特征与阈值。根目录下的旧模型和历史指标继续保留。
+5. 用 `joblib.load(可信运行目录 / "model.joblib")` 加载本项目生成的新模型，向 `predict(raw_dataframe)` 或 `predict_proba(raw_dataframe)` 传入原始特征。模型按训练时的列和变换输出标签、概率。旧版仅接受数值矩阵的产物不能充当新基线。
 
-## 📐 系统架构
-
-```mermaid
-flowchart LR
-    subgraph 数据层
-        A1[车型数据<br/>Kaggle / CarAPI] --> B[数据清洗与<br/>特征工程]
-        A2[OBD 驾驶行为<br/>KIT / VED] --> B
-    end
-    B --> D1[随机森林<br/>模块权重 β]
-    B --> D2[岭回归<br/>驾驶评分 s]
-    D1 --> E[动态推荐策略<br/>双端调节 + 双条件触发]
-    D2 --> E
-    E --> F[分模块个性化<br/>保养周期]
-    F --> G[历史回测<br/>成本矩阵评估]
-```
+数据配置位于 `configs/data/`，模型参数位于 `configs/model/module_weights.yaml`，折数、阈值、搜索范围、数据和产物根目录位于 `configs/config.yaml`。同一套配置随 wheel 安装。历史的 7,560 为内部留出成本，10,180 来自查看官方测试结果后的阈值探索，两者不用于排名或证明收益。
 
 ## 📦 项目结构
 
@@ -34,7 +19,7 @@ flowchart LR
 ├── pyproject.toml            # 依赖与工具配置 (唯一事实来源)
 ├── Makefile                  # 常用任务入口
 ├── Dockerfile / docker-compose.yml
-├── .github/workflows/ci.yml  # 推送即跑 ruff/mypy/pytest
+├── .github/workflows/ci.yml  # 纳入版本库后用于 main 推送和 PR
 ├── configs/                  # Hydra 分层配置 (data / model / policy)
 ├── src/smart_maintenance/    # 源码包 (src 布局)
 │   ├── cli.py                # Typer 命令行入口
@@ -48,7 +33,7 @@ flowchart LR
 ├── notebooks/                # EDA 与策略仿真 (VSCode % 格式)
 ├── tests/                    # 单元测试 (合成数据, 不依赖真实数据)
 ├── data/                     # 原始数据 (git 忽略, 见 data/README.md)
-└── outputs/                  # 模型产物与回测报告 (git 忽略)
+└── outputs/                  # 模型产物与分类报告 (git 忽略)
 ```
 
 ## 📊 数据源
@@ -75,10 +60,10 @@ smart-maintenance data                             # 下载缺失数据集 + 解
 
 # 3. 训练 / 评估 / 推荐
 smart-maintenance train                            # 默认 data=vehicle_maintenance model=module_weights
-smart-maintenance train -o experiment.resume=false # 从零重训 (默认 resume=true: 有模型则增强训练)
-smart-maintenance train data=logistics model=survival   # Hydra 覆写切换数据集/模型
-smart-maintenance evaluate                         # 回测 + 成本矩阵
-smart-maintenance recommend                        # 生成分模块个性化周期表
+smart-maintenance train -o data=scania_aps          # APS 官方划分与计分
+smart-maintenance train -o data=logistics           # 非 APS 只报误报、漏报数
+smart-maintenance evaluate                         # 查看当前数据集、实验的最近分类报告
+smart-maintenance recommend                        # 生成旧规则演示表
 
 # 4. 测试与代码质量
 make test && make lint
@@ -88,7 +73,7 @@ make test && make lint
 
 ```bash
 docker compose up -d mlflow        # 启动追踪服务 (http://localhost:5000)
-smart-maintenance train mlflow_enabled=true
+smart-maintenance train -o experiment.mlflow_enabled=true
 ```
 
 ## 📓 Notebook

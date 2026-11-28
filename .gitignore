@@ -33,5 +33,10 @@ mlflow/
 Thumbs.db
 .DS_Store
 
-.github
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/ci.yml
 .vscode
+
+/AI_Skills/

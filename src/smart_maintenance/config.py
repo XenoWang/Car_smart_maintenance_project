@@ -7,8 +7,10 @@ from pathlib import Path
 from hydra import compose, initialize_config_dir
 from omegaconf import DictConfig
 
-# configs/ 位于项目根目录 (src/smart_maintenance/config.py -> 上溯两级)
-CONFIG_DIR = Path(__file__).resolve().parents[2] / "configs"
+_PACKAGE = Path(__file__).resolve().parent
+CONFIG_DIR = _PACKAGE / "configs"
+if not CONFIG_DIR.is_dir():
+    CONFIG_DIR = _PACKAGE.parents[1] / "configs"  # editable 源码布局
 
 
 def load_config(overrides: list[str] | None = None) -> DictConfig:

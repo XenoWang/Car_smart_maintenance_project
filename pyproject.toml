@@ -67,6 +67,9 @@ smart-maintenance = "smart_maintenance.cli:app"
 [tool.hatch.build.targets.wheel]
 packages = ["src/smart_maintenance"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"configs" = "smart_maintenance/configs"
+
 [tool.ruff]
 line-length = 100
 target-version = "py310"

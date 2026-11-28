@@ -78,7 +78,7 @@ class ModuleWeightModel(BaseModel):
         return self
 
     def predict(self, X: pd.DataFrame) -> pd.Series:
-        return pd.Series(self.model.predict(X), index=X.index)
+        return (self.predict_proba(X)["pos"] >= self.threshold).astype(int).rename(None)
 
     def predict_proba(self, X: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(self.model.predict_proba(X), index=X.index, columns=["neg", "pos"])

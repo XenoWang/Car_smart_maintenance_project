@@ -3,5 +3,6 @@ path: ${paths.data_dir}/logistics-vehicle-maintenance/logistics_dataset_with_mai
 target: Maintenance_Required
 # 可选: 严重度分级目标 (Normal/Minor/Major), 供多分类建模使用
 severity_target: null
-drop_columns: []
+# 首批分类不使用车辆标识、时间字符串及需要保养结算或既有评分的字段。
+drop_columns: [Vehicle_ID, Last_Maintenance_Date, Maintenance_Type, Maintenance_Cost, Downtime_Maintenance, Impact_on_Efficiency, Predictive_Score]
 missing_threshold: 0.5

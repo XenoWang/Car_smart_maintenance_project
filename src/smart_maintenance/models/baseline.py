@@ -1,0 +1,75 @@
+"""在训练折上拟合原始表到分类器的完整变换，并保存同一决策规则。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
+
+from smart_maintenance.data.features import selected_columns
+
+
+class BaselineFeatures(TransformerMixin, BaseEstimator):
+    def __init__(
+        self, missing_threshold: float, min_variance: float, corr_threshold: float
+    ) -> None:
+        self.missing_threshold = missing_threshold
+        self.min_variance = min_variance
+        self.corr_threshold = corr_threshold
+
+    def _inputs(self, X: pd.DataFrame) -> pd.DataFrame:
+        absent = self.input_columns_.difference(X.columns)
+        if len(absent):
+            raise ValueError(f"缺少分类输入字段: {list(absent)}")
+        frame = X.loc[:, self.input_columns_].copy()
+        for col in self.category_columns_:
+            frame[col] = frame[col].astype("string").fillna("missing").astype(str)
+        return frame
+
+    def fit(self, X: pd.DataFrame, y: pd.Series) -> BaselineFeatures:
+        if not X.columns.is_unique:
+            raise ValueError("分类输入包含重名字段")
+        missing = X.isna().mean()
+        self.input_columns_ = X.columns[(missing <= self.missing_threshold) & (missing < 1)]
+        retained = X.loc[:, self.input_columns_]
+        numeric = retained.select_dtypes(include="number").columns.tolist()
+        self.category_columns_ = [c for c in retained.columns if c not in numeric]
+        self.encoder_ = ColumnTransformer(
+            [
+                ("numeric", SimpleImputer(strategy="median"), numeric),
+                (
+                    "category",
+                    OneHotEncoder(handle_unknown="ignore", sparse_output=False),
+                    self.category_columns_,
+                ),
+            ]
+        ).set_output(transform="pandas")
+        encoded = self.encoder_.fit_transform(self._inputs(X))
+        self.selected_columns_ = selected_columns(
+            encoded, y, self.corr_threshold, self.min_variance
+        )
+        if not self.selected_columns_:
+            raise ValueError("训练折经过筛选后没有可用特征")
+        return self
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        return self.encoder_.transform(self._inputs(X)).loc[:, self.selected_columns_]
+
+
+@dataclass
+class ClassificationBaseline:
+    """训练产物接受原始字段；列重排和额外字段不改变其决策。"""
+
+    estimator: Pipeline
+    threshold: float
+
+    def predict_proba(self, X: pd.DataFrame) -> pd.DataFrame:
+        return pd.DataFrame(self.estimator.predict_proba(X), index=X.index, columns=["neg", "pos"])
+
+    def predict(self, X: pd.DataFrame) -> pd.Series:
+        return (self.predict_proba(X)["pos"] >= self.threshold).astype(int).rename(None)

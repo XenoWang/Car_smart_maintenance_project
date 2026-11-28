@@ -3,9 +3,9 @@
 用法:
     smart-maintenance data                          # 下载/解压数据
     smart-maintenance train                         # 训练 + 评估 + 保存产物
-    smart-maintenance train -o data=logistics -o model=survival   # Hydra 覆写
+    smart-maintenance train -o data=scania_aps   # Hydra 覆写
     smart-maintenance recommend                     # 生成个性化周期对照表
-    smart-maintenance evaluate                      # 查看产物指标与回测演示
+    smart-maintenance evaluate                      # 查看分类基线报告
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ def train(overrides: list[str] | None = OverrideOption) -> None:
 
 @app.command()
 def evaluate(overrides: list[str] | None = OverrideOption) -> None:
-    """查看已保存指标, 并对演示数据进行成本回测."""
+    """查看指定数据集与实验的分类报告."""
     from smart_maintenance.pipeline import evaluate
 
     cfg = load_config(list(overrides or []))
@@ -55,7 +55,7 @@ def evaluate(overrides: list[str] | None = OverrideOption) -> None:
 
 @app.command()
 def recommend(overrides: list[str] | None = OverrideOption) -> None:
-    """按驾驶评分档位生成分模块个性化周期对照表."""
+    """按驾驶评分档位生成手写规则演示表，仅用于对照."""
     from smart_maintenance.pipeline import recommend
 
     cfg = load_config(list(overrides or []))

@@ -1,0 +1,112 @@
+"""分类基线的折内隔离、官方计分和原始样本推理回归用例。"""
+
+import json
+from collections import Counter
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+import pytest
+from sklearn.dummy import DummyClassifier
+from sklearn.pipeline import Pipeline
+
+import smart_maintenance
+from smart_maintenance.config import load_config
+from smart_maintenance.models.baseline import BaselineFeatures, ClassificationBaseline
+from smart_maintenance.pipeline import run
+
+
+def test_local_checkout_binding(monkeypatch, tmp_path: Path) -> None:
+    # 本批在 editable 开发环境执行，解释器必须使用本次改动所在的源码。
+    monkeypatch.chdir(tmp_path)
+    checkout = Path(__file__).resolve().parents[1]
+    assert Path(smart_maintenance.__file__).resolve().parent == checkout / "src/smart_maintenance"
+    assert load_config(["data=scania_aps"]).data.cost.fn == 500
+
+
+def test_transform_uses_training_median_and_vocabulary() -> None:
+    train = pd.DataFrame({"v": [2, 4, 6], "group": ["a", "b", "a"]})
+    features = BaselineFeatures(0.5, 0.0, 1.0).fit(train, pd.Series([0, 1, 0]))
+    probe = pd.DataFrame({"group": ["unknown", "a"], "v": [np.nan, 10000]})
+    result = features.transform(probe)
+    assert result.iloc[0].to_dict() == {
+        "numeric__v": 4,
+        "category__group_a": 0,
+        "category__group_b": 0,
+    }
+    with pytest.raises(ValueError, match="缺少分类输入字段"):
+        features.transform(probe.drop(columns="v"))
+
+
+def test_saved_raw_decision_uses_inclusive_threshold(tmp_path: Path) -> None:
+    X = pd.DataFrame({"sensor": [1, 2, 3, 4]})
+    # 正类先验固定为 1/4，森林默认多数类决策与阈值决策在此不同。
+    estimator = Pipeline([("prior", DummyClassifier(strategy="prior"))]).fit(X, [0, 0, 0, 1])
+    bundle = ClassificationBaseline(estimator, threshold=0.25)
+    dest = tmp_path / "threshold.joblib"
+    joblib.dump(bundle, dest)
+    loaded = joblib.load(dest)
+    for model in (bundle, loaded):
+        assert model.predict_proba(X)["pos"].tolist() == [0.25] * 4
+        assert model.predict(X).tolist() == [1] * 4
+
+
+def test_aps_folds_official_rows_and_cost(tmp_path: Path, monkeypatch) -> None:
+    cfg = load_config(["data=scania_aps", "model.n_estimators=5", "model.n_jobs=1"])
+    cfg.paths.artifacts_dir = str(tmp_path)
+    cfg.data.train_path = str(tmp_path / "train.csv")
+    cfg.data.test_path = str(tmp_path / "official.csv")
+    train = pd.DataFrame({"class": ["neg", "pos"] * 30, "sensor": [0, 100] * 30})
+    official = pd.DataFrame(
+        {"class": ["pos", "neg", "neg", "neg", "pos"], "sensor": [-10, 120, 150, -20, 220]}
+    )
+    train.to_csv(cfg.data.train_path, index=False)
+    official.to_csv(cfg.data.test_path, index=False)
+    seen = []
+    real_fit = BaselineFeatures.fit
+
+    def record_fit(self, X, y):
+        seen.append((set(X.index), set(X["sensor"]), set(y.index)))
+        return real_fit(self, X, y)
+
+    monkeypatch.setattr(BaselineFeatures, "fit", record_fit)
+    metrics = run(cfg)
+    assert metrics == {"n_false_positives": 2, "n_false_negatives": 1, "total_cost": 520}
+    assert all(values == {0, 100} and rows == labels for rows, values, labels in seen)
+    assert sorted(len(rows) for rows, _, _ in seen) == [40, 40, 40, 60]
+    folds = [rows for rows, _, _ in seen if len(rows) == 40]
+    assert Counter(i for rows in folds for i in rows) == {i: 2 for i in range(60)}
+    (directory,) = (tmp_path / "classification/scania_aps/baseline").iterdir()
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    assert (manifest["train_rows"], manifest["test_rows"], manifest["split"]) == (
+        60,
+        5,
+        "official_aps_test",
+    )
+    bundle = joblib.load(directory / "model.joblib")
+    assert bundle.predict(official[["sensor"]]).tolist() == [0, 1, 1, 0, 1]
+
+
+def test_non_aps_only_counts_and_preserves_old_artifacts(tmp_path: Path) -> None:
+    cfg = load_config(["data=logistics", "model.n_estimators=5", "model.n_jobs=1"])
+    cfg.paths.artifacts_dir = str(tmp_path)
+    cfg.data.path = str(tmp_path / "snapshot.csv")
+    pd.DataFrame({"signal": [0, 100] * 30, "Maintenance_Required": [0, 1] * 30}).to_csv(
+        cfg.data.path, index=False
+    )
+    legacy = tmp_path / "model.joblib"
+    legacy.write_bytes(b"historic artifact")
+    for _ in range(2):
+        assert run(cfg) == {"n_false_positives": 0, "n_false_negatives": 0}
+    assert legacy.read_bytes() == b"historic artifact"
+    snapshots = list((tmp_path / "classification/logistics/baseline").glob("*/manifest.json"))
+    assert len(snapshots) == 2
+    for path in snapshots:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        assert (manifest["train_rows"], manifest["test_rows"]) == (48, 12)
+        assert manifest["cost"] is None
+        assert manifest["threshold"] == 0.5
+    cfg.experiment.resume = True
+    with pytest.raises(ValueError, match="从零训练"):
+        run(cfg)

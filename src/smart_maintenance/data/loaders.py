@@ -71,7 +71,9 @@ def load_logistics(
     path: str | Path, file: str = "logistics_dataset_with_maintenance_required.csv"
 ) -> pd.DataFrame:
     """Logistics Vehicle Maintenance History: 目标 Maintenance_Required."""
-    p = Path(path) / file
+    p = Path(path)
+    if p.is_dir():
+        p = p / file
     df = pd.read_csv(p, low_memory=False)
     validate_columns(df, ["Maintenance_Required"])
     return df
@@ -132,20 +134,21 @@ def load_ved_static(data_dir: str | Path) -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True)
 
 
-def load_dataset(cfg: DictConfig) -> tuple[pd.DataFrame, str]:
-    """按配置分发加载二分类数据集, 返回 (DataFrame, 目标列名).
+def load_dataset(cfg: DictConfig) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+    """按配置分发加载二分类数据集, 返回原始训练表及可选的官方测试表.
 
     已接入: vehicle_maintenance / logistics / scania_aps.
     cmapss 与 ved 为时序/行为数据, 由对应模块单独调用, 不走此入口.
     """
+    official_test = None
     name = cfg.data.name
     if name == "vehicle_maintenance":
         df = load_vehicle_maintenance(cfg.data.path)
     elif name == "logistics":
         df = load_logistics(cfg.data.path)
     elif name == "scania_aps":
-        df, _ = load_scania_aps(cfg.data.train_path, cfg.data.test_path)
+        df, official_test = load_scania_aps(cfg.data.train_path, cfg.data.test_path)
     else:
         raise NotImplementedError(f"数据集 {name} 未接入二分类流水线")
     log.info("dataset_loaded", name=name, rows=len(df), columns=len(df.columns))
-    return df, cfg.data.target
+    return df, official_test

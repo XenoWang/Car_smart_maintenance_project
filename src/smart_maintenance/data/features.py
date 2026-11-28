@@ -119,8 +119,16 @@ def select_features(
 
     选择依据仅来自训练集, 再同步应用到测试集, 避免数据泄漏.
     """
+    final = selected_columns(X_train, y_train, corr_threshold, min_variance)
+    return X_train[final], X_test[final], final
+
+
+def selected_columns(
+    X_train: pd.DataFrame, y_train: pd.Series, corr_threshold: float, min_variance: float
+) -> list[str]:
+    """只从本训练折推导保留列，供后续样本复用。"""
     kept = X_train.columns[X_train.var() > min_variance].tolist()
-    x_tr, x_te = X_train[kept], X_test[kept]
+    x_tr = X_train[kept]
 
     # 仅看上三角 (含对角) 的相关系数, 避免重复比较
     corr = x_tr.corr().abs()
@@ -131,5 +139,4 @@ def select_features(
             r_col = abs(x_tr[col].corr(y_train))
             r_other = abs(x_tr[other].corr(y_train))
             dropped.add(col if r_col <= r_other else other)
-    final = [c for c in kept if c not in dropped]
-    return x_tr[final], x_te[final], final
+    return [c for c in kept if c not in dropped]

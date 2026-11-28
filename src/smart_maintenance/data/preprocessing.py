@@ -42,8 +42,13 @@ def clip_outliers_iqr(
 def binarize_target(y: pd.Series) -> pd.Series:
     """目标列二值化: 数值列直接转 int, 文本列按正类词表匹配."""
     if pd.api.types.is_numeric_dtype(y):
+        if not y.isin([0, 1]).all():
+            raise ValueError("数值标签必须为 0 或 1")
         return y.astype(int)
-    return y.astype(str).str.strip().str.lower().isin(POSITIVE_LABELS).astype(int)
+    labels = y.astype("string").str.strip().str.lower()
+    if not labels.isin(POSITIVE_LABELS | {"neg", "negative", "no", "false", "0"}).all():
+        raise ValueError("训练或评估数据包含缺失或未知的二分类标签")
+    return labels.isin(POSITIVE_LABELS).astype(int)
 
 
 def build_model_matrix(

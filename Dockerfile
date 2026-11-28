@@ -6,9 +6,9 @@ WORKDIR /app
 # 先复制依赖声明层, 利用 Docker 缓存
 COPY pyproject.toml README.md ./
 COPY src/ src/
+COPY configs/ configs/
 RUN pip install --no-cache-dir .
 
-COPY configs/ configs/
 COPY scripts/ scripts/
 
 ENV PYTHONUNBUFFERED=1 \

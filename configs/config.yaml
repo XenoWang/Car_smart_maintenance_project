@@ -1,5 +1,5 @@
 # 全局配置入口: 通过 defaults 挂载 data / model / policy 配置组
-# 命令行覆写示例: smart-maintenance train data=logistics model=survival
+# 命令行覆写示例: smart-maintenance train -o data=scania_aps
 defaults:
   - data: vehicle_maintenance
   - model: module_weights
@@ -16,21 +16,24 @@ features:
 paths:
   data_dir: ${oc.env:SM_DATA_DIR,data}
   artifacts_dir: ${oc.env:SM_ARTIFACTS_DIR,outputs/artifacts}
+  classification_dir: ${paths.artifacts_dir}/classification
   reports_dir: outputs/reports
 
 experiment:
   name: baseline
-  # true = 已存在模型时加载并增量训练 (warm_start 追加新树); false = 每次从零重训
-  resume: true
-  # 默认关闭; docker compose up mlflow 后用 --override mlflow_enabled=true 或设环境变量
+  # 每次独立训练，不加载历史模型。
+  resume: false
+  # 默认关闭; docker compose up mlflow 后用 -o experiment.mlflow_enabled=true
   mlflow_enabled: false
   mlflow_tracking_uri: ${oc.env:MLFLOW_TRACKING_URI,http://127.0.0.1:5000}
 
-# 评估设置 (Scania APS 竞赛成本口径)
+# 非 APS 分类只统计 FP/FN。APS 使用其数据配置中的官方权重。
 evaluate:
-  tune_threshold: true   # 训练集 3 折 CV 上自动选择成本最优决策阈值
-  cost_fp: 10            # 不必要检查成本
-  cost_fn: 500           # 漏检故障成本
-
+  threshold: 0.5        # 不调优的二分类任务
+  oof_folds: 3          # 仅 APS 训练集
+  threshold_grid:
+    start: 0.01
+    stop: 0.99
+    count: 99
 logging:
   level: INFO
