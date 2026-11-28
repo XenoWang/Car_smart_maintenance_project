@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
@@ -31,7 +32,7 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
             frame[col] = frame[col].astype("string").fillna("missing").astype(str)
         return frame
 
-    def fit(self, X: pd.DataFrame, y: pd.Series) -> BaselineFeatures:
+    def fit(self, X: pd.DataFrame, y: pd.Series | np.ndarray) -> BaselineFeatures:
         if not X.columns.is_unique:
             raise ValueError("分类输入包含重名字段")
         missing = X.isna().mean()
@@ -50,8 +51,10 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
             ]
         ).set_output(transform="pandas")
         encoded = self.encoder_.fit_transform(self._inputs(X))
+        # cross_val_predict 传入按训练折行顺序排列的数组，相关性计算按索引对齐。
+        labels = pd.Series(y, index=X.index)
         self.selected_columns_ = selected_columns(
-            encoded, y, self.corr_threshold, self.min_variance
+            encoded, labels, self.corr_threshold, self.min_variance
         )
         if not self.selected_columns_:
             raise ValueError("训练折经过筛选后没有可用特征")

@@ -8,10 +8,12 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import urllib.request
 import zipfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[3]  # 项目根目录
 DATA_DIR = ROOT / "data"
@@ -50,6 +52,22 @@ MANUAL_NOTES = [
         "https://www.radar-service.eu/radar/en/dataset/bCtGxdTklQlfQcAq",
     ),
 ]
+
+
+def _proxy_endpoint(proxy: str) -> str:
+    """日志只使用解析后的主机和显式端口，无法识别时隐藏原值。"""
+    if not proxy:
+        return "无"
+    try:
+        address = proxy if "://" in proxy or proxy.startswith("//") else f"//{proxy}"
+        parsed = urlsplit(address)
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        return "（地址无效）"
+    if not host or not re.fullmatch(r"[A-Za-z0-9.:-]+", host):
+        return "（地址无效）"
+    host = f"[{host}]" if ":" in host else host
+    return host if port is None else f"{host}:{port}"
 
 
 def _set_proxy_env() -> None:
@@ -107,7 +125,7 @@ def download_kaggle(handle: str, dest_dir: Path) -> None:
         print(f"  [ok] kaggle API 下载完成 -> {dest_dir.name}/")
         return
     except OSError as e:
-        print(f"  [warn] 未配置 Kaggle 凭证 ({e}), 回退 kagglehub 免凭证下载")
+        print(f"  [warn] Kaggle API 不可用 ({type(e).__name__}), 回退 kagglehub 免凭证下载")
     import kagglehub
 
     kagglehub.dataset_download(handle, path=str(dest_dir))
@@ -121,10 +139,13 @@ def clone_git(name: str, url: str, dest_dir: Path) -> None:
         print(f"  [skip] {name} 已克隆")
         return
     cmd = ["git", "clone", "--depth", "1", url, str(dest_dir)]
+    env = None
     if PROXY:
-        cmd = ["git", "-c", f"http.proxy={PROXY}", "-c", f"https.proxy={PROXY}", *cmd[1:]]
+        env = {**os.environ, "SM_DOWNLOAD_PROXY": PROXY}
+        cmd[1:1] = ["--config-env=http.proxy=SM_DOWNLOAD_PROXY"]
     print(f"  [git] {url}")
-    subprocess.run(cmd, check=True)
+    # Git 的错误输出可能包含代理地址；由调用方报告失败类型。
+    subprocess.run(cmd, check=True, env=env, stderr=subprocess.DEVNULL)
     print(f"  [ok] {name} 克隆完成 -> {dest_dir.name}/")
 
 
@@ -158,7 +179,7 @@ def download_all(only: list[str] | None = None, skip: list[str] | None = None) -
     only_set = set(only or [])
     skip_set = set(skip or [])
     DATA_DIR.mkdir(exist_ok=True)
-    print(f"数据目录: {DATA_DIR} | 代理: {PROXY or '无'}")
+    print(f"数据目录: {DATA_DIR} | 代理: {_proxy_endpoint(PROXY)}")
     failed: list[str] = []
 
     for name, (url, fname) in DIRECT_FILES.items():
@@ -170,7 +191,7 @@ def download_all(only: list[str] | None = None, skip: list[str] | None = None) -
             download_file(url, zip_path)
             unzip_file(zip_path, zip_path.parent)
         except Exception as e:
-            print(f"  [fail] {name}: {e}")
+            print(f"  [fail] {name}: {type(e).__name__}")
             failed.append(name)
 
     for name, handle in KAGGLE_DATASETS.items():
@@ -180,7 +201,7 @@ def download_all(only: list[str] | None = None, skip: list[str] | None = None) -
         try:
             download_kaggle(handle, DATA_DIR / name)
         except Exception as e:
-            print(f"  [fail] {name}: {e}")
+            print(f"  [fail] {name}: {type(e).__name__}")
             failed.append(name)
 
     for name, url in GIT_DATASETS.items():
@@ -189,8 +210,11 @@ def download_all(only: list[str] | None = None, skip: list[str] | None = None) -
         print(f"\n== {name} (git) ==")
         try:
             clone_git(name, url, DATA_DIR / name)
+        except subprocess.CalledProcessError as e:
+            print(f"  [fail] {name}: git 返回 {e.returncode}")
+            failed.append(name)
         except Exception as e:
-            print(f"  [fail] {name}: {e}")
+            print(f"  [fail] {name}: {type(e).__name__}")
             failed.append(name)
 
     print("\n" + "=" * 56)

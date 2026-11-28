@@ -39,6 +39,16 @@ def test_transform_uses_training_median_and_vocabulary() -> None:
         features.transform(probe.drop(columns="v"))
 
 
+def test_correlated_features_align_array_labels_to_fold_rows() -> None:
+    # 第一列与标签完全一致，第二列仅近似；行号模拟交叉验证切出的训练折。
+    frame = pd.DataFrame(
+        {"exact": [0, 0, 1, 1], "noisy": [0, 0, 0.8, 1.2]}, index=[30, 20, 90, 40]
+    )
+    features = BaselineFeatures(0.5, 0.0, 0.9).fit(frame, np.array([0, 0, 1, 1]))
+    expected = frame[["exact"]].astype(float).rename(columns={"exact": "numeric__exact"})
+    pd.testing.assert_frame_equal(features.transform(frame), expected)
+
+
 def test_saved_raw_decision_uses_inclusive_threshold(tmp_path: Path) -> None:
     X = pd.DataFrame({"sensor": [1, 2, 3, 4]})
     # 正类先验固定为 1/4，森林默认多数类决策与阈值决策在此不同。
@@ -67,13 +77,15 @@ def test_aps_folds_official_rows_and_cost(tmp_path: Path, monkeypatch) -> None:
     real_fit = BaselineFeatures.fit
 
     def record_fit(self, X, y):
-        seen.append((set(X.index), set(X["sensor"]), set(y.index)))
+        seen.append((tuple(X.index), set(X["sensor"]), tuple(y)))
         return real_fit(self, X, y)
 
     monkeypatch.setattr(BaselineFeatures, "fit", record_fit)
     metrics = run(cfg)
     assert metrics == {"n_false_positives": 2, "n_false_negatives": 1, "total_cost": 520}
-    assert all(values == {0, 100} and rows == labels for rows, values, labels in seen)
+    for rows, values, labels in seen:
+        assert values == {0, 100}
+        assert labels == tuple(i % 2 for i in rows)
     assert sorted(len(rows) for rows, _, _ in seen) == [40, 40, 40, 60]
     folds = [rows for rows, _, _ in seen if len(rows) == 40]
     assert Counter(i for rows in folds for i in rows) == {i: 2 for i in range(60)}
