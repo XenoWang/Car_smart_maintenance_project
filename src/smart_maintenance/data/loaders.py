@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import csv
 from collections.abc import Callable
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from omegaconf import DictConfig
+from pandas.io.common import get_handle
 
+from smart_maintenance.utils.io import validated_csv_header
 from smart_maintenance.utils.logging import get_logger
 
 log = get_logger(__name__)
@@ -62,22 +64,35 @@ def _cached(name: str, loader: Callable[[], pd.DataFrame]) -> pd.DataFrame:
     return df
 
 
-def _check_header(path: str | Path, skiprows: int = 0) -> None:
-    """在 pandas 自动重命名重复列之前检查表头，防止标签副本进入特征。"""
-    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+def _read_csv(
+    path: str | Path,
+    *,
+    skiprows: int = 0,
+    na_values: list[str] | None = None,
+    dtype: dict[str, str] | None = None,
+) -> pd.DataFrame:
+    """表头与正文使用相同的压缩格式推断，先检查原名，再按规范化列名读入。"""
+    source = Path(path)
+    with get_handle(source, "r", encoding="utf-8-sig", compression="infer") as opened:
+        stream = iter(opened.handle)
         for _ in range(skiprows):
-            next(stream)
-        header = next((row for row in csv.reader(stream) if row), [])
-    if not header or any(not col.strip() for col in header):
-        raise ValueError("分类数据的表头或字段名为空")
-    if len({col.strip() for col in header}) != len(header):
-        raise ValueError("分类数据表头包含重复字段")
+            next(stream, None)
+        header = validated_csv_header(stream)
+    return pd.read_csv(
+        source,
+        skiprows=skiprows,
+        header=0,
+        index_col=False,
+        names=header,
+        na_values=na_values,
+        dtype=dtype,
+        low_memory=False,
+    )
 
 
 def load_vehicle_maintenance(path: str | Path) -> pd.DataFrame:
     """Kaggle Vehicle Maintenance Data: 20 列, 目标 Need_Maintenance."""
-    _check_header(path)
-    df = pd.read_csv(path)
+    df = _read_csv(path)
     validate_columns(df, ["Need_Maintenance"])
     return df
 
@@ -89,16 +104,15 @@ def load_logistics(
     p = Path(path)
     if p.is_dir():
         p = p / file
-    _check_header(p)
-    df = pd.read_csv(p, low_memory=False)
+    df = _read_csv(p)
     validate_columns(df, ["Maintenance_Required"])
     return df
 
 
 def _find_header_row(path: Path) -> int:
     """UCI 分发的文件在头部内嵌 GPL 许可证文本, 定位真正表头所在行 (0-based)."""
-    with open(path, encoding="utf-8-sig", errors="replace") as f:
-        for i, line in enumerate(f):
+    with get_handle(path, "r", encoding="utf-8-sig", compression="infer", errors="replace") as source:
+        for i, line in enumerate(source.handle):
             if line.startswith(("class,", '"class",')):
                 return i
     return 0
@@ -111,8 +125,7 @@ def load_scania_aps(
 
     def read_table(path: str | Path) -> pd.DataFrame:
         skiprows = _find_header_row(Path(path))
-        _check_header(path, skiprows)
-        table = pd.read_csv(path, skiprows=skiprows, na_values=["na"])
+        table = _read_csv(path, skiprows=skiprows, na_values=["na"])
         validate_columns(table, ["class"])
         if table.empty:
             raise ValueError("APS 数据表没有样本")
@@ -134,6 +147,11 @@ def load_cmapss(dir_path: str | Path, subset: str = "FD001") -> dict[str, pd.Dat
         frame = pd.read_csv(dir_path / f"{prefix}_{subset}.txt", sep=r"\s+", header=None)
         if len(frame.columns) != len(columns) or frame.isna().any().any():
             raise ValueError(f"C-MAPSS {prefix} 文件列数不符或存在缺失字段")
+        if any(
+            not pd.api.types.is_numeric_dtype(t) or pd.api.types.is_bool_dtype(t)
+            for t in frame.dtypes
+        ) or not np.isfinite(frame.to_numpy(dtype=float)).all():
+            raise ValueError(f"C-MAPSS {prefix} 文件包含非数值或非有限字段")
         frame.columns = pd.Index(columns)
         return frame
 
@@ -142,6 +160,8 @@ def load_cmapss(dir_path: str | Path, subset: str = "FD001") -> dict[str, pd.Dat
     rul = read_matrix("RUL", ["rul"])
     if len(rul) != test["unit"].nunique():
         raise ValueError("C-MAPSS 剩余寿命行数与测试机组数不匹配")
+    if (rul["rul"] < 0).any():
+        raise ValueError("C-MAPSS 剩余寿命不能为负")
     return {"train": train, "test": test, "rul": rul}
 
 
@@ -156,7 +176,7 @@ def load_ved_dynamic(dynamic_dir: str | Path, weeks: int | None = None) -> pd.Da
         raise FileNotFoundError(f"{dynamic_dir} 下未找到周级 CSV, 请先运行 scripts/extract_ved.py")
     frames = []
     for path in files:
-        frame = pd.read_csv(path, dtype=VED_DTYPES)
+        frame = _read_csv(path, dtype=VED_DTYPES)
         if "OAT[DegC]" not in frame:
             frame = frame.rename(columns={"Outside Air Temperature[DegC]": "OAT[DegC]"})
         validate_columns(frame, ["VehId", "Trip", "Timestamp(ms)", *VED_SIGNALS])

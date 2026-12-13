@@ -35,6 +35,7 @@ class SurvivalModel(BaseModel):
             y: 结构化数组或表，包含 duration（或 duration_days）和 event 两列。
                event=1 表示观察到保养发生, 0 表示删失.
         """
+        self._validate_training_rows(X, y)
         fields = y.columns if isinstance(y, pd.DataFrame) else y.dtype.names or ()
         duration_name = "duration" if "duration" in fields else "duration_days"
         if "event" not in fields or duration_name not in fields:
@@ -47,17 +48,20 @@ class SurvivalModel(BaseModel):
             raise ValueError("观测时间必须是非负有限数")
         y_arr = Surv.from_arrays(events.astype(bool), durations, name_time="duration")
         self.model = clone(self.model).fit(X, y_arr)
+        self._feature_names = X.columns.copy()
         self._time_grid = np.unique(y_arr["duration"][y_arr["event"]])
         return self
 
     def risk_scores(self, X: pd.DataFrame) -> pd.Series:
         """风险分 (越高越需尽快保养)."""
+        self._validate_prediction_columns(X)
         return pd.Series(self.model.predict(X), index=X.index)
 
     def expected_time_to_service(self, X: pd.DataFrame) -> pd.Series:
         """积分区间为 [0, 最后一次训练事件时间]，不外推尾部或推断当前车龄。"""
         if self._time_grid is None or len(self._time_grid) == 0:
             raise RuntimeError("模型未训练或训练集无事件样本")
+        self._validate_prediction_columns(X)
         # 首个事件前生存概率为 1，此后按每个事件发生后的阶梯高度积分。
         grid = self._time_grid
         widths = np.diff(grid)

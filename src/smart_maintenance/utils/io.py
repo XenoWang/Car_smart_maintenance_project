@@ -2,14 +2,44 @@
 
 from __future__ import annotations
 
+import csv
 import json
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
 import joblib
+
+
+def validated_csv_header(lines: Iterable[str], *, required_label: str | None = None) -> list[str]:
+    """在表格解析器推断索引前核对逻辑记录，支持带逗号或换行的引号字段。"""
+    reader = csv.reader(lines, strict=True)
+    try:
+        header = [name.strip() for name in next((row for row in reader if row), [])]
+        if not header or not all(header):
+            raise ValueError("数据表头存在空字段名")
+        if len(set(header)) != len(header):
+            raise ValueError("数据表头包含重复字段")
+        label = header.index(required_label) if required_label is not None else None
+        seen = False
+        for row in reader:
+            if not row:
+                continue
+            if len(row) != len(header):
+                raise ValueError(
+                    f"CSV 数据列数与表头不一致，第 {reader.line_num} 行应有 "
+                    f"{len(header)} 列，实际 {len(row)} 列"
+                )
+            if label is not None and not row[label].strip():
+                raise ValueError(f"CSV 第 {reader.line_num} 行缺少标签")
+            seen = True
+        if label is not None and not seen:
+            raise ValueError("CSV 缺少带标签的数据行")
+    except csv.Error as exc:
+        raise ValueError(f"CSV 第 {reader.line_num} 行格式无效") from exc
+    return header
 
 
 @contextmanager

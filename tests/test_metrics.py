@@ -113,3 +113,13 @@ def test_metrics_refuse_misaligned_sample_identity() -> None:
         expected_calibration_error(labels, reversed_rows)
     with pytest.raises(ValueError, match="样本顺序"):
         find_cost_optimal_threshold(labels, reversed_rows)
+
+
+def test_nonnegative_integer_costs_cannot_wrap_around_to_negative() -> None:
+    # 低阈值有两次误报，总分 2**63。高阈值仅漏一次，总分 1。
+    threshold, cost = find_cost_optimal_threshold(
+        [0, 0, 1], [0.7, 0.6, 0.5], 2**62, 1, np.array([0.5, 0.8])
+    )
+    assert (threshold, cost) == (0.8, 1.0)
+    with pytest.raises(ValueError, match="超出"):
+        maintenance_cost([0, 0], [1, 1], cost_fp=1e308)

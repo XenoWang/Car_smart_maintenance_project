@@ -141,3 +141,18 @@ def test_text_time_is_sorted_numerically() -> None:
         }
     )
     assert build_driving_features(trips).loc[1, "distance_km"] == pytest.approx(0.1)
+
+
+def test_missing_engine_signals_do_not_erase_other_vehicles(trip_signals: pd.DataFrame) -> None:
+    trips = trip_signals.copy()
+    for column in ("rpm", "load", "ambient_temp"):
+        trips[column] = trips[column].astype("Float64")
+        trips.loc[trips["VehId"] == 1, column] = pd.NA
+    result = build_driving_features(trips)
+    assert result.loc[1, "distance_km"] > 0
+    unavailable = ["idle_ratio", "rpm_mean", "rpm_std", "load_mean", "cold_start_ratio"]
+    assert result.loc[1, unavailable].isna().all()
+    assert result.loc[2, "load_mean"] == 40
+    assert result.loc[2, "cold_start_ratio"] == 0.5
+    with pytest.raises(ValueError, match="无穷"):
+        build_driving_features(trips.assign(rpm=np.inf))

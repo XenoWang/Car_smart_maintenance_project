@@ -45,6 +45,54 @@ def test_recommend_cli_writes_demo_under_configured_root(tmp_path: Path, monkeyp
     assert oil["adjusted_km"].tolist() == [8200, 10000, 11800]
 
 
+def test_train_then_evaluate_with_quiet_logging(tmp_path: Path, monkeypatch) -> None:
+    data = tmp_path / "data/vehicle-maintenance-data"
+    data.mkdir(parents=True)
+    artifacts = tmp_path / "artifacts"
+    monkeypatch.setenv("SM_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("SM_ARTIFACTS_DIR", str(artifacts))
+    # 无噪声的两个簇，日期字段两端的空格不能绕过配置中的列剔除。
+    rows = pd.DataFrame(
+        {
+            "signal": [0, 100] * 50,
+            " Last_Service_Date ": [f"day-{i}" for i in range(100)],
+            "Need_Maintenance": [0, 1] * 50,
+        }
+    )
+    rows.to_csv(data / "vehicle_maintenance_data.csv", index=False)
+    runner = CliRunner()
+    options = ["-o", "logging.level=WARNING", "-o", "experiment.name=offline"]
+    training = runner.invoke(
+        app, ["train", *options, "-o", "model.n_estimators=5", "-o", "model.n_jobs=1"]
+    )
+    assert training.exit_code == 0, training.output
+    root = artifacts / "classification/vehicle_maintenance/offline"
+    (directory,) = root.iterdir()
+    manifest_path = directory / "manifest.json"
+    original = manifest_path.read_bytes()
+    manifest = json.loads(original)
+    assert manifest["required_raw_columns"] == ["signal"]
+    assert (manifest["train_rows"], manifest["test_rows"]) == (80, 20)
+    result = runner.invoke(app, ["evaluate", *options])
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert report["run_id"] == directory.name
+    assert report["experiment"] == "offline"
+    assert report["metrics"] == {"n_false_positives": 0, "n_false_negatives": 0}
+    assert report["metrics_digest_verified"] is True
+
+    # 无摘要旧清单仍能查询，提示不得混入标准输出的 JSON。
+    del manifest["metrics_sha256"]
+    try:
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        legacy = runner.invoke(app, ["evaluate", *options])
+        assert legacy.exit_code == 0, legacy.output
+        assert json.loads(legacy.stdout)["metrics_digest_verified"] is False
+        assert "旧清单" in legacy.stderr
+    finally:
+        manifest_path.write_bytes(original)
+
+
 def test_tracking_receives_real_exception_without_masking_it(monkeypatch) -> None:
     tracker = Mock()
     run = MagicMock()

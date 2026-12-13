@@ -16,6 +16,20 @@ class BaseModel(ABC):
 
     name: str = "base"
 
+    @staticmethod
+    def _validate_training_rows(X: pd.DataFrame, y: object) -> None:
+        """有行标识的目标必须逐行匹配，不能让下游数组转换丢失配对信息。"""
+        if not X.columns.is_unique:
+            raise ValueError("训练特征不能包含重名列")
+        if isinstance(y, (pd.Series, pd.DataFrame)) and not X.index.equals(y.index):
+            raise ValueError("训练目标的索引及顺序必须与特征一致")
+
+    def _validate_prediction_columns(self, X: pd.DataFrame) -> None:
+        """补充检查整数列名。没有保存列名的旧模型仍由原估计器校验。"""
+        columns = getattr(self, "_feature_names", None)
+        if columns is not None and not X.columns.equals(columns):
+            raise ValueError("预测样本的特征及顺序必须与训练时一致")
+
     @abstractmethod
     def fit(self, X: pd.DataFrame, y: Any, **kwargs: Any) -> BaseModel:
         """训练模型, 返回 self 以支持链式调用."""

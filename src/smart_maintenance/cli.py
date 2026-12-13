@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import json
+
 import typer
 
 from smart_maintenance.config import load_config
@@ -53,11 +55,14 @@ def train(overrides: list[str] | None = OverrideOption) -> None:
 @app.command()
 def evaluate(overrides: list[str] | None = OverrideOption) -> None:
     """查看指定数据集与实验的分类报告."""
-    from smart_maintenance.pipeline import evaluate
+    from smart_maintenance.pipeline import read_report
 
     cfg = load_config(list(overrides or []))
     setup_logging(cfg.logging.level)
-    evaluate(cfg)
+    report = read_report(cfg)
+    if not report["metrics_digest_verified"]:
+        typer.echo("旧清单没有指标摘要，无法核对指标文件来源。", err=True)
+    typer.echo(json.dumps(report, ensure_ascii=False))
 
 
 @app.command()

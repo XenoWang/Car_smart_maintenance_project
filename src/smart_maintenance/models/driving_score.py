@@ -41,6 +41,7 @@ class DrivingScoreModel(BaseModel):
             X: build_driving_features 输出的车辆级行为特征.
             y: 回归目标; 缺省时用领域规则合成的磨损指数.
         """
+        self._validate_training_rows(X, y)
         target = wear_index(X) if y is None else y
         if not np.isfinite(target.to_numpy(dtype=float)).all() or target.max() - target.min() <= 1e-9:
             raise ValueError("磨损目标必须有限且有差异，无法用常量目标评分")
@@ -48,12 +49,14 @@ class DrivingScoreModel(BaseModel):
         scaler = clone(self.scaler)
         model = clone(self.model).fit(scaler.fit_transform(X), target)
         self.scaler, self.model = scaler, model
+        self._feature_names = X.columns.copy()
         self._target_min = float(target.min())
         self._target_max = float(target.max())
         return self
 
     def score(self, X: pd.DataFrame) -> pd.Series:
         """输出 0-1 温和度评分 (磨损指数归一化后取反)."""
+        self._validate_prediction_columns(X)
         x_scaled = self.scaler.transform(X)
         raw = pd.Series(self.model.predict(x_scaled), index=X.index)
         span = self._target_max - self._target_min

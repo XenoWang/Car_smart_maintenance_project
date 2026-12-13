@@ -40,7 +40,12 @@ def _trip_features(g: pd.DataFrame, dt_s: float | None) -> pd.Series:
     """相邻采样点间按平均速度积分，状态取区间起点，末点不外推。"""
     g = g.sort_values("t", kind="stable")
     speed = g["speed_kmh"].to_numpy(dtype=float)
-    rpm = g["rpm"].to_numpy(dtype=float)
+    # 按行程转换可空信号，避免复制整张周表。整段缺测时保留空统计量。
+    signals = g[["rpm", "load", "ambient_temp"]].to_numpy(dtype=float, na_value=np.nan)
+    if np.isinf(signals).any():
+        raise ValueError("车辆信号不能包含无穷值")
+    rpm = signals[:, 0]
+    rpm_series = pd.Series(rpm)
     elapsed = np.diff(g["t"].to_numpy(dtype=float))
     if (elapsed <= 0).any():
         raise ValueError("同一行程内的时间戳必须唯一")
@@ -52,7 +57,7 @@ def _trip_features(g: pd.DataFrame, dt_s: float | None) -> pd.Series:
     speeding = speed[:-1] > SPEEDING_THRESHOLD
     idle = (speed[:-1] < IDLE_SPEED) & (rpm[:-1] > 0)
     rpm_known = np.isfinite(rpm[:-1])
-    temp = g["ambient_temp"].iloc[0]
+    temp = signals[0, 2]
     return pd.Series(
         {
             "distance_km": float(np.dot(speed[:-1] + speed[1:], elapsed) / 7200),
@@ -63,9 +68,9 @@ def _trip_features(g: pd.DataFrame, dt_s: float | None) -> pd.Series:
             "rpm_observed_s": elapsed[rpm_known].sum(),
             "idle_s": elapsed[idle & rpm_known].sum(),
             "cold_start": float(temp < COLD_START_TEMP) if pd.notna(temp) else np.nan,
-            "rpm_mean": float(g["rpm"].mean()),
-            "rpm_std": float(g["rpm"].std()),
-            "load_mean": float(g["load"].mean()),
+            "rpm_mean": rpm_series.mean(),
+            "rpm_std": rpm_series.std(),
+            "load_mean": pd.Series(signals[:, 1]).mean(),
         }
     )
 

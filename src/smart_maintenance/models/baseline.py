@@ -24,15 +24,18 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
         self.min_variance = min_variance
         self.corr_threshold = corr_threshold
 
-    def _inputs(self, X: pd.DataFrame) -> pd.DataFrame:
+    @staticmethod
+    def _inputs(
+        X: pd.DataFrame, columns: pd.Index, categories: list[str], escape: bool
+    ) -> pd.DataFrame:
         if not X.columns.is_unique:
             raise ValueError("分类输入包含重名字段")
-        absent = self.input_columns_.difference(X.columns)
+        absent = columns.difference(X.columns)
         if len(absent):
             raise ValueError(f"缺少分类输入字段: {list(absent)}")
-        frame = X.loc[:, self.input_columns_].copy()
-        for col in self.category_columns_:
-            if getattr(self, "escape_categories_", False):
+        frame = X.loc[:, columns].copy()
+        for col in categories:
+            if escape:
                 frame[col] = category_values(frame[col])
             else:  # 老模型仍沿用拟合时的类别编码。
                 frame[col] = frame[col].astype("string").fillna("missing").astype(str)
@@ -46,14 +49,16 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
         if not 0 <= self.missing_threshold <= 1:
             raise ValueError("缺失率阈值必须在 [0, 1] 内")
         missing = X.isna().mean()
-        self.input_columns_ = X.columns[(missing <= self.missing_threshold) & (missing < 1)]
-        retained = X.loc[:, self.input_columns_]
-        numeric = retained.select_dtypes(include="number").columns.tolist()
-        self.category_columns_ = [c for c in retained.columns if c not in numeric]
-        self.escape_categories_ = True
-        self.encoder_ = ColumnTransformer(
+        columns = X.columns[(missing <= self.missing_threshold) & (missing < 1)]
+        if not len(columns):
+            raise ValueError("训练折经过筛选后没有可用特征")
+        numeric = X.loc[:, columns].select_dtypes(include="number").columns
+        numeric_mask = columns.isin(numeric)
+        categories = columns[~numeric_mask].tolist()
+        # 整数列名可能与列位置不同，用掩码选择当前训练折的列。
+        encoder = ColumnTransformer(
             [
-                ("numeric", SimpleImputer(strategy="median"), numeric),
+                ("numeric", SimpleImputer(strategy="median"), numeric_mask),
                 (
                     "category",
                     OneHotEncoder(
@@ -61,22 +66,29 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
                         sparse_output=False,
                         feature_name_combiner=category_name,
                     ),
-                    self.category_columns_,
+                    ~numeric_mask,
                 ),
             ]
         ).set_output(transform="pandas")
-        encoded = self.encoder_.fit_transform(self._inputs(X))
+        encoded = encoder.fit_transform(self._inputs(X, columns, categories, escape=True))
         # cross_val_predict 传入按训练折行顺序排列的数组，相关性计算按索引对齐。
         labels = pd.Series(np.asarray(y), index=X.index)
-        self.selected_columns_ = selected_columns(
-            encoded, labels, self.corr_threshold, self.min_variance
-        )
-        if not self.selected_columns_:
+        selected = selected_columns(encoded, labels, self.corr_threshold, self.min_variance)
+        if not selected:
             raise ValueError("训练折经过筛选后没有可用特征")
+        # 拟合与筛选全部成功后再替换上一版输入契约和编码器。
+        self.input_columns_ = columns
+        self.category_columns_ = categories
+        self.escape_categories_ = True
+        self.encoder_ = encoder
+        self.selected_columns_ = selected
         return self
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:
-        return self.encoder_.transform(self._inputs(X)).loc[:, self.selected_columns_]
+        frame = self._inputs(
+            X, self.input_columns_, self.category_columns_, getattr(self, "escape_categories_", False)
+        )
+        return self.encoder_.transform(frame).loc[:, self.selected_columns_]
 
 
 @dataclass

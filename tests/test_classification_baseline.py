@@ -14,7 +14,7 @@ from sklearn.pipeline import Pipeline
 import smart_maintenance
 from smart_maintenance.config import load_config
 from smart_maintenance.models.baseline import BaselineFeatures, ClassificationBaseline
-from smart_maintenance.pipeline import evaluate, run
+from smart_maintenance.pipeline import evaluate, read_report, run
 
 
 def test_local_checkout_binding(monkeypatch, tmp_path: Path) -> None:
@@ -177,6 +177,8 @@ def test_report_identity_and_incomplete_run(tmp_path: Path, monkeypatch) -> None
     report = root / "run-1"
     report.mkdir(parents=True)
     (root / "run-2").mkdir()  # 模拟最新一次尚未发布指标。
+    (root / "run-3").mkdir()
+    (root / "run-3/metrics.json").write_text("{}", encoding="utf-8")  # 只有指标，缺运行清单。
     (report / "metrics.json").write_text('{"n_false_positives": 2, "n_false_negatives": 3}')
     identity = {
         "dataset": "logistics", "run_id": "run-1", "target": "Maintenance_Required",
@@ -192,6 +194,10 @@ def test_report_identity_and_incomplete_run(tmp_path: Path, monkeypatch) -> None
     assert messages[0]["metrics"] == {"n_false_positives": 2, "n_false_negatives": 3}
     for key in ("dataset", "run_id", "experiment", "target", "split"):
         manifest.write_text(json.dumps({**identity, key: "elsewhere"}), encoding="utf-8")
+        with pytest.raises(ValueError, match="不匹配"):
+            evaluate(cfg)
+    for malformed in (None, {"model": None}):
+        manifest.write_text(json.dumps({**identity, "config": malformed}), encoding="utf-8")
         with pytest.raises(ValueError, match="不匹配"):
             evaluate(cfg)
     # JSON 布尔值在 Python 中属于整数子类，但不属于数值阈值。
@@ -237,3 +243,65 @@ def test_reject_single_class_in_internal_holdout(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="留出集缺少"):
         run(cfg)
     assert not (tmp_path / "artifacts").exists()
+
+
+def test_failed_refit_keeps_the_last_valid_feature_contract() -> None:
+    # 5 和 20 是列标识，去掉全空列后 20 对应位置 0。
+    data = pd.DataFrame({5: [np.nan] * 4, 20: [2.0, 4.0, 6.0, 8.0]})
+    labels = pd.Series([0, 0, 1, 1])
+    features = BaselineFeatures(0.5, 0.0, 0.9).fit(data, labels)
+    probe = pd.DataFrame({20: [np.nan, 8.0]})
+    assert features.transform(probe).to_numpy().tolist() == [[5.0], [8.0]]
+    with pytest.raises(ValueError, match="没有可用特征"):
+        features.fit(pd.DataFrame({"other": [1] * 4}), labels)
+    assert features.transform(probe).to_numpy().tolist() == [[5.0], [8.0]]
+
+
+@pytest.mark.parametrize("invalid", [True, False, "0.5", None, 1.01])
+def test_fixed_threshold_checked_before_input_access(invalid, tmp_path: Path) -> None:
+    cfg = load_config(["data=vehicle_maintenance"])
+    cfg.data.path = str(tmp_path / "not-read.csv")
+    cfg.evaluate.threshold = invalid
+    with pytest.raises(ValueError, match="阈值"):
+        run(cfg)
+
+
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ("evaluate.threshold_grid.count=2.5", "候选数"),
+        ("evaluate.threshold_grid.start=false", "阈值"),
+        ("evaluate.oof_folds=1", "折数"),
+    ],
+)
+def test_invalid_aps_search_is_rejected_before_fitting(override, message, tmp_path: Path) -> None:
+    cfg = load_config(["data=scania_aps", override])
+    cfg.paths.data_dir = str(tmp_path)
+    with pytest.raises(ValueError, match=message):
+        run(cfg)
+
+
+def test_legacy_aps_float_cost_must_still_match_the_error_counts(tmp_path: Path) -> None:
+    cfg = load_config(["data=scania_aps"])
+    cfg.paths.artifacts_dir = str(tmp_path)
+    folder = tmp_path / "classification/scania_aps/baseline/previous"
+    folder.mkdir(parents=True)
+    manifest = {
+        "run_id": "previous",
+        "dataset": "scania_aps",
+        "experiment": "baseline",
+        "target": "class",
+        "split": "official_aps_test",
+        "threshold": 0.25,
+        "config": {"model": {"name": "module_weights"}},
+    }
+    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    counts = {"n_false_positives": 2, "n_false_negatives": 1}
+    metrics = folder / "metrics.json"
+    metrics.write_text(json.dumps({**counts, "total_cost": 520.0}), encoding="utf-8")
+    report = read_report(cfg)
+    assert report["metrics"]["total_cost"] == 520
+    assert report["metrics_digest_verified"] is False
+    metrics.write_text(json.dumps({**counts, "total_cost": 520.5}), encoding="utf-8")
+    with pytest.raises(ValueError, match="总分"):
+        read_report(cfg)

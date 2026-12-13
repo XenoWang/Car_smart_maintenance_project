@@ -127,6 +127,11 @@ def test_failed_increment_does_not_consume_the_next_tree_budget() -> None:
         model.predict(data[[1, 0]])
     with pytest.raises(ValueError):
         model.incremental_fit(data.iloc[:-1], labels, 3)
+    # 同索引但数值无效，确保也覆盖进入估计器后才失败的情况。
+    invalid = data.astype(float)
+    invalid.iloc[0, 0] = np.inf
+    with pytest.raises(ValueError):
+        model.incremental_fit(invalid, labels, 3)
     assert model.n_estimators_trained == 5
     model.incremental_fit(data, labels, 2)
     assert model.n_estimators_trained == 7
@@ -140,6 +145,10 @@ def test_failed_score_refit_preserves_predictions_and_rejects_wrong_model(tmp_pa
     assert before.iloc[0] > before.iloc[-1]
     with pytest.raises(ValueError):
         model.fit(data + 1000, pd.Series([0.0, 1.0]))
+    invalid = data + 1000
+    invalid.loc[0, "signal"] = np.nan
+    with pytest.raises(ValueError):
+        model.fit(invalid, pd.Series([0.0, 0.25, 0.75, 1.0]))
     pd.testing.assert_series_equal(model.predict(data), before)
     destination = tmp_path / "driver.joblib"
     model.save(destination)
@@ -154,3 +163,38 @@ def test_failed_cox_refit_preserves_fitted_schema_and_time_grid() -> None:
     with pytest.raises(ValueError):
         model.fit(data.rename(columns={"age": "other"}), labels.assign(event=0))
     assert model.expected_time_to_service(data).tolist() == [4.0, 4.0, 4.0]
+
+
+def test_independent_models_reject_shuffled_targets() -> None:
+    data = pd.DataFrame({"signal": [0.0, 1.0, 2.0, 3.0]}, index=[40, 20, 10, 30])
+    labels = pd.Series([0, 0, 1, 1], index=data.index)
+    misaligned = labels.iloc[::-1]
+    forest = ModuleWeightModel(n_estimators=5, class_weight=None)
+    with pytest.raises(ValueError, match="索引"):
+        forest.fit(data, misaligned)
+    forest.fit(data, labels)
+    with pytest.raises(ValueError, match="索引"):
+        forest.incremental_fit(data, misaligned, 2)
+    assert forest.n_estimators_trained == 5
+    with pytest.raises(ValueError, match="索引"):
+        DrivingScoreModel().fit(data, misaligned)
+    survival = pd.DataFrame({"duration": [1, 2, 3, 4], "event": misaligned})
+    with pytest.raises(ValueError, match="索引"):
+        SurvivalModel().fit(data, survival)
+
+
+def test_saved_model_rejects_reordered_integer_columns(tmp_path: Path) -> None:
+    data = pd.DataFrame({12: [0.0, 1.0, 2.0, 3.0], 7: [0.0, 1.0, 0.0, 1.0]})
+    driver = DrivingScoreModel().fit(data, pd.Series([0.0, 0.25, 0.75, 1.0]))
+    file = tmp_path / "score.joblib"
+    driver.save(file)
+    loaded = DrivingScoreModel.load(file)
+    with pytest.raises(ValueError, match="顺序"):
+        loaded.predict(data[[7, 12]])
+    events = pd.DataFrame({"duration": [4, 6, 7, 8], "event": [1, 0, 0, 0]})
+    survival = SurvivalModel().fit(data, events)
+    assert survival.expected_time_to_service(data).tolist() == [4.0] * 4
+    with pytest.raises(ValueError, match="顺序"):
+        survival.risk_scores(data[[7, 12]])
+    with pytest.raises(ValueError, match="顺序"):
+        survival.expected_time_to_service(data[[7, 12]])

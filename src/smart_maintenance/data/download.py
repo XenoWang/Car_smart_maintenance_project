@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import csv
 import inspect
 import os
 import re
@@ -19,11 +18,12 @@ import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from io import TextIOWrapper
-from pathlib import Path
+from itertools import chain
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from smart_maintenance.utils.io import atomic_output
+from smart_maintenance.utils.io import atomic_output, validated_csv_header
 
 DATA_DIR = Path("data")
 PROXY = os.environ.get("PROXY", "http://127.0.0.1:7897")
@@ -137,12 +137,9 @@ def _valid_download(path: Path, required: tuple[str, ...] = ()) -> bool:
                     header = next((line for line in stream if line.startswith(("class,", '"class",'))), None)
                     if header is None:
                         return False
-                    columns = next(csv.reader([header]))
-                    sample = next((row for row in csv.reader(stream) if row), [])
-                    if len(sample) != len(columns):
-                        return False
+                    validated_csv_header(chain([header], stream), required_label="class")
             return True
-    except (zipfile.BadZipFile, EOFError, zlib.error, UnicodeError, csv.Error):
+    except (zipfile.BadZipFile, EOFError, zlib.error, ValueError):
         return False
 
 
@@ -186,10 +183,26 @@ def unzip_file(zip_path: Path, dest_dir: Path) -> None:
         for member in zf.infolist():
             if member.is_dir():
                 continue
-            target = (root / member.filename).resolve()
-            if not target.is_relative_to(root) or target == archive_path or target in targets:
+            relative = PureWindowsPath(member.filename)
+            if relative.anchor or ".." in relative.parts or not relative.parts:
+                raise ValueError("压缩包内文件路径无效")
+            target = root.joinpath(*relative.parts)
+            if (
+                target.resolve() != target
+                or not target.is_relative_to(root)
+                or target == archive_path
+                or target in targets
+                or target.is_dir()
+            ):
                 raise ValueError("压缩包内文件路径无效")
             targets[target] = member
+        # 全部路径核验通过后再写入，避免先发布部分文件才发现目录冲突。
+        for target in targets:
+            for parent in target.parents:
+                if parent == root:
+                    break
+                if parent in targets or parent.is_file():
+                    raise ValueError("压缩包中的目录与文件冲突")
         for target, member in targets.items():
             if _matches_member(target, member.file_size, member.CRC):
                 continue
@@ -214,10 +227,8 @@ def _has_kaggle_data(directory: Path, names: tuple[str, ...]) -> bool:
         )
         try:
             with (directory / names[0]).open(encoding="utf-8-sig", newline="") as stream:
-                reader = csv.reader(stream)
-                header = next(reader, [])
-                return label in header and len(next(reader, [])) == len(header)
-        except (UnicodeError, csv.Error):
+                validated_csv_header(stream, required_label=label)
+        except ValueError:
             return False
     return True
 

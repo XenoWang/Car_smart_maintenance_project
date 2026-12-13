@@ -84,6 +84,12 @@ def _metrics_digest(metrics: dict[str, int]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _threshold(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+        raise ValueError("分类阈值必须是 [0, 1] 内的数值")
+    return float(value)
+
+
 def run(cfg: DictConfig) -> dict[str, Any]:
     root = _experiment_dir(cfg)
     if cfg.experiment.resume:
@@ -93,6 +99,15 @@ def run(cfg: DictConfig) -> dict[str, Any]:
         raise ValueError("APS 官方成本固定为误报 10、漏报 500")
     if aps and Path(cfg.data.train_path).resolve() == Path(cfg.data.test_path).resolve():
         raise ValueError("APS 官方训练文件和测试文件必须不同")
+    if aps:
+        grid = cfg.evaluate.threshold_grid
+        start, stop = _threshold(grid.start), _threshold(grid.stop)
+        if start >= stop or type(grid.count) is not int or grid.count < 2:
+            raise ValueError("无效的 APS 阈值搜索范围或候选数")
+        if type(cfg.evaluate.oof_folds) is not int or cfg.evaluate.oof_folds < 2:
+            raise ValueError("APS 折数必须为不小于 2 的整数")
+    else:
+        threshold = _threshold(cfg.evaluate.threshold)
 
     train, official_test = load_dataset(cfg)
     target = cfg.data.target
@@ -145,13 +160,7 @@ def run(cfg: DictConfig) -> dict[str, Any]:
     with start_run(
         cfg.experiment.name, cfg.experiment.mlflow_tracking_uri, cfg.experiment.mlflow_enabled
     ):
-        threshold = float(cfg.evaluate.threshold)
-        if not 0 <= threshold <= 1:
-            raise ValueError("分类阈值必须位于 [0, 1]")
         if aps:
-            grid = cfg.evaluate.threshold_grid
-            if not (0 <= grid.start < grid.stop <= 1 and grid.count >= 2):
-                raise ValueError("无效的 APS 阈值搜索范围或候选数")
             folds = StratifiedKFold(
                 n_splits=cfg.evaluate.oof_folds, shuffle=True, random_state=cfg.seed
             )
@@ -163,7 +172,7 @@ def run(cfg: DictConfig) -> dict[str, Any]:
                 oof,
                 cfg.data.cost.fp,
                 cfg.data.cost.fn,
-                thresholds=np.linspace(grid.start, grid.stop, grid.count),
+                thresholds=np.linspace(start, stop, grid.count),
             )
         estimator.fit(X_train, y_train)
         model = ClassificationBaseline(estimator, threshold)
@@ -216,13 +225,21 @@ def run(cfg: DictConfig) -> dict[str, Any]:
     return metrics
 
 
-def evaluate(cfg: DictConfig) -> None:
+def read_report(cfg: DictConfig) -> dict[str, Any]:
     """读取指定数据集、实验最近一次完整写出的分类报告。"""
-    reports = sorted(_experiment_dir(cfg).glob("*/metrics.json"))
+    reports = sorted(
+        path
+        for path in _experiment_dir(cfg).glob("*/metrics.json")
+        if path.is_file() and (path.parent / "manifest.json").is_file()
+    )
     if not reports:
         raise FileNotFoundError("该数据集与实验尚无新格式的分类报告")
     path = reports[-1]
     manifest = load_json(path.parent / "manifest.json")
+    if not isinstance(manifest, dict):
+        raise ValueError("分类报告的运行清单无效")
+    config = manifest.get("config")
+    model_config = config.get("model") if isinstance(config, dict) else None
     expected = {
         "run_id": path.parent.name,
         "dataset": cfg.data.name,
@@ -231,24 +248,17 @@ def evaluate(cfg: DictConfig) -> None:
         "split": "official_aps_test" if cfg.data.name == "scania_aps" else "internal_stratified_holdout",
     }
     if (
-        not isinstance(manifest, dict)
+        not isinstance(model_config, dict)
+        or model_config.get("name") != cfg.model.name
         or any(manifest.get(key) != value for key, value in expected.items())
-        or manifest.get("config", {}).get("model", {}).get("name") != cfg.model.name
     ):
         raise ValueError("分类报告与运行目录、数据集或实验配置不匹配")
-    threshold = manifest.get("threshold")
-    if (
-        not isinstance(threshold, (int, float))
-        or isinstance(threshold, bool)
-        or not 0 <= threshold <= 1
-    ):
-        raise ValueError("分类报告的阈值必须在 [0, 1] 内")
+    threshold = _threshold(manifest.get("threshold"))
     metrics = load_json(path)
-    keys = {"n_false_positives", "n_false_negatives"}
-    if cfg.data.name == "scania_aps":
-        keys.add("total_cost")
+    counts = {"n_false_positives", "n_false_negatives"}
+    keys = counts | {"total_cost"} if cfg.data.name == "scania_aps" else counts
     if not isinstance(metrics, dict) or set(metrics) != keys or any(
-        type(value) is not int or value < 0 for value in metrics.values()
+        type(metrics[key]) is not int or metrics[key] < 0 for key in counts
     ):
         raise ValueError("分类指标字段或错误计数不合法")
     fp, fn = metrics["n_false_positives"], metrics["n_false_negatives"]
@@ -256,20 +266,32 @@ def evaluate(cfg: DictConfig) -> None:
         count = manifest["test_rows"]
         if type(count) is not int or count < 1 or fp + fn > count:
             raise ValueError("测试行数无效或分类错误数超过测试行数")
-    if "total_cost" in metrics and metrics["total_cost"] != 10 * fp + 500 * fn:
-        raise ValueError("APS 总分与误报、漏报不一致")
-    if "metrics_sha256" in manifest:
-        if manifest["metrics_sha256"] != _metrics_digest(metrics):
-            raise ValueError("指标文件与运行清单的摘要不匹配")
-    else:
-        log.warning("legacy_report_without_metrics_digest", run_id=path.parent.name)
-    log.info(
-        "classification_report",
+    if "total_cost" in metrics:
+        # 早期配置可将 10、500 写成浮点数，允许数值相等的历史总分。
+        total = metrics["total_cost"]
+        if (
+            isinstance(total, bool)
+            or not isinstance(total, (int, float))
+            or total != 10 * fp + 500 * fn
+        ):
+            raise ValueError("APS 总分与误报、漏报不一致")
+    if "metrics_sha256" in manifest and manifest["metrics_sha256"] != _metrics_digest(metrics):
+        raise ValueError("指标文件与运行清单的摘要不匹配")
+    return {
         **expected,
-        model=cfg.model.name,
-        threshold=threshold,
-        metrics=metrics,
-    )
+        "model": cfg.model.name,
+        "threshold": threshold,
+        "metrics": metrics,
+        "metrics_digest_verified": "metrics_sha256" in manifest,
+    }
+
+
+def evaluate(cfg: DictConfig) -> None:
+    """保留程序调用时的结构化报告日志。"""
+    report = read_report(cfg)
+    if not report["metrics_digest_verified"]:
+        log.warning("legacy_report_without_metrics_digest", run_id=report["run_id"])
+    log.info("classification_report", **report)
 
 
 def recommend(cfg: DictConfig) -> None:

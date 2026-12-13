@@ -1,7 +1,10 @@
 """加载边界检查，样本均为临时文件。"""
 
+import gzip
 from pathlib import Path
+from zipfile import ZipFile
 
+import pandas as pd
 import pytest
 
 from smart_maintenance.data.loaders import (
@@ -69,3 +72,66 @@ def test_ved_validates_each_week_before_combining(tmp_path: Path) -> None:
     assert load_ved_dynamic(tmp_path, weeks=1)["OAT[DegC]"].tolist() == [12]
     with pytest.raises(KeyError, match="OAT"):
         load_ved_dynamic(tmp_path)
+
+
+def test_compressed_csv_headers_are_checked_before_pandas_renaming(tmp_path: Path) -> None:
+    vehicle = tmp_path / "vehicles.csv.gz"
+    vehicle.write_bytes(gzip.compress(b" signal ,Need_Maintenance\n7,1\n8,0\n"))
+    expected = pd.DataFrame({"signal": [7, 8], "Need_Maintenance": [1, 0]})
+    pd.testing.assert_frame_equal(load_vehicle_maintenance(vehicle), expected)
+    vehicle.write_bytes(gzip.compress(b"Need_Maintenance, Need_Maintenance \n1,1\n"))
+    with pytest.raises(ValueError, match="重复"):
+        load_vehicle_maintenance(vehicle)
+
+    logistics = tmp_path / "logistics.zip"
+    with ZipFile(logistics, "w") as archive:
+        archive.writestr("logistics.csv", "Maintenance_Required, Maintenance_Cost \n0,75\n")
+    assert load_logistics(logistics).iloc[0].to_dict() == {
+        "Maintenance_Required": 0,
+        "Maintenance_Cost": 75,
+    }
+
+
+def test_compressed_aps_license_does_not_hide_header(tmp_path: Path) -> None:
+    train, test = tmp_path / "train.csv.gz", tmp_path / "test.csv.gz"
+    train.write_bytes(gzip.compress(b'license\nterms\n"class",reading\nneg,na\npos,8\n'))
+    test.write_bytes(gzip.compress(b"license\nclass,reading\npos,5\n"))
+    training, held_out = load_scania_aps(train, test)
+    assert training["class"].tolist() == ["neg", "pos"]
+    assert pd.isna(training.at[0, "reading"])
+    assert held_out.iloc[0].to_dict() == {"class": "pos", "reading": 5}
+
+
+def test_extra_field_must_not_shift_labels_into_an_index(tmp_path: Path) -> None:
+    path = tmp_path / "extra.csv"
+    path.write_text("Need_Maintenance,signal\n1,0,7\n0,1,8\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="列数与表头不一致"):
+        load_vehicle_maintenance(path)
+
+
+@pytest.mark.parametrize("later_row", ["0", "0,8,9"])
+def test_bad_width_after_a_valid_record_is_rejected(tmp_path: Path, later_row: str) -> None:
+    path = tmp_path / "later.csv.gz"
+    content = f"Need_Maintenance,signal\n1,7\n{later_row}\n"
+    path.write_bytes(gzip.compress(content.encode("utf-8")))
+    with pytest.raises(ValueError, match="第 3 行"):
+        load_vehicle_maintenance(path)
+
+
+def test_quoted_multiline_field_and_explicit_missing_value_are_valid(tmp_path: Path) -> None:
+    path = tmp_path / "quoted.csv"
+    path.write_bytes(b'Need_Maintenance,description,signal\n1,"a,b\nc",9\n0,plain,\n')
+    table = load_vehicle_maintenance(path)
+    assert table["Need_Maintenance"].tolist() == [1, 0]
+    assert table["description"].tolist() == ["a,b\nc", "plain"]
+    assert table.at[0, "signal"] == 9
+    assert pd.isna(table.at[1, "signal"])
+
+
+@pytest.mark.parametrize("value", ["invalid", "inf", "-1"])
+def test_cmapss_invalid_remaining_lifetime(tmp_path: Path, value: str) -> None:
+    for prefix in ("train", "test"):
+        (tmp_path / f"{prefix}_FD001.txt").write_text("1 " * 26 + "\n", encoding="utf-8")
+    (tmp_path / "RUL_FD001.txt").write_text(value + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="C-MAPSS"):
+        load_cmapss(tmp_path)

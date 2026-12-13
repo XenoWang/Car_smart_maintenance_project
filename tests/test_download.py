@@ -103,6 +103,39 @@ def test_ved_checkout_without_parts_is_not_complete(tmp_path: Path) -> None:
     assert download.download_all(only=["VED"]) == ["VED"]
 
 
+def test_damaged_later_row_cannot_replace_existing_files(tmp_path: Path, monkeypatch) -> None:
+    folder = tmp_path / "nested/data/scania-aps"
+    folder.mkdir(parents=True)
+    previous = folder / "aps_failure_training_set.csv"
+    previous.write_bytes(b"class,sensor\nneg,7\n")
+    payload = io.BytesIO()
+    with zipfile.ZipFile(payload, "w") as archive:
+        archive.writestr("aps_failure_training_set.csv", "class,sensor\npos,1\nneg\n")
+        archive.writestr("aps_failure_test_set.csv", "class,sensor\npos,2\n")
+    response = io.BytesIO(payload.getvalue())
+    response.headers = {}
+    opener = Mock()
+    opener.open.return_value = response
+    monkeypatch.setattr(download.urllib.request, "build_opener", lambda *args: opener)
+    assert download.download_all(only=["scania-aps"]) == ["scania-aps"]
+    assert list(folder.iterdir()) == [previous]
+    assert previous.read_bytes() == b"class,sensor\nneg,7\n"
+
+
+def test_archive_destination_conflict_detected_before_replacing_files(tmp_path: Path) -> None:
+    bundle = tmp_path / "example.zip"
+    existing = tmp_path / "first.csv"
+    existing.write_bytes(b"original contents")
+    with zipfile.ZipFile(bundle, "w") as archive:
+        archive.writestr("first.csv", b"replacement")
+        archive.writestr("other", b"file")
+        archive.writestr("other/second.csv", b"value")
+    with pytest.raises(ValueError, match="冲突"):
+        download.unzip_file(bundle, tmp_path)
+    assert existing.read_bytes() == b"original contents"
+    assert not (tmp_path / "other").exists()
+
+
 def test_header_only_kaggle_cache_is_replaced(tmp_path: Path, monkeypatch) -> None:
     name = "vehicle-maintenance-data"
     file = tmp_path / "nested/data" / name / "vehicle_maintenance_data.csv"

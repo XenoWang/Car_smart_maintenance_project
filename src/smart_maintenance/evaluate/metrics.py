@@ -66,7 +66,10 @@ def maintenance_cost(
     _validate_costs(cost_fp, cost_fn)
     n_fp = int(((y_true == 0) & (y_pred == 1)).sum())
     n_fn = int(((y_true == 1) & (y_pred == 0)).sum())
-    return float(n_fp * cost_fp + n_fn * cost_fn), n_fp, n_fn
+    total = n_fp * float(cost_fp) + n_fn * float(cost_fn)
+    if not isfinite(total):
+        raise ValueError("分类总成本超出可表示的数值范围")
+    return total, n_fp, n_fn
 
 
 def classification_summary(
@@ -141,6 +144,10 @@ def find_cost_optimal_threshold(
     positives = np.sort(scores[labels == 1])
     fp = len(negatives) - np.searchsorted(negatives, candidates, side="left")
     fn = np.searchsorted(positives, candidates, side="left")
-    costs = fp * cost_fp + fn * cost_fn
+    # 整型权重与整型数组直接相乘可能溢出为负成本。
+    with np.errstate(over="ignore"):
+        costs = fp * float(cost_fp) + fn * float(cost_fn)
     best = int(np.argmin(costs))
+    if not np.isfinite(costs[best]):
+        raise ValueError("分类总成本超出可表示的数值范围")
     return float(candidates[best]), float(costs[best])

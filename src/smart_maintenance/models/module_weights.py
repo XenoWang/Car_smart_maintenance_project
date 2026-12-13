@@ -50,6 +50,7 @@ class ModuleWeightModel(BaseModel):
 
     def fit(self, X: pd.DataFrame, y: pd.Series, **kwargs: object) -> ModuleWeightModel:
         """训练模型 (从零构建森林)."""
+        self._validate_training_rows(X, y)
         if set(np.unique(y)) != {0, 1}:
             raise ValueError("模块权重实验必须同时包含 0 和 1 两类标签")
         forest = clone(self.model).set_params(
@@ -71,6 +72,7 @@ class ModuleWeightModel(BaseModel):
         """
         if not hasattr(self.model, "estimators_"):
             raise RuntimeError("模型尚未训练, 无法增强训练; 请先 fit")
+        self._validate_training_rows(X, y)
         if (
             not self.model.warm_start
             or isinstance(n_estimators_add, bool)
