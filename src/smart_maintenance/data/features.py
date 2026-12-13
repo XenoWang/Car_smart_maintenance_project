@@ -42,10 +42,12 @@ def _trip_features(g: pd.DataFrame, dt_s: float | None) -> pd.Series:
     speed = g["speed_kmh"].to_numpy(dtype=float)
     rpm = g["rpm"].to_numpy(dtype=float)
     elapsed = np.diff(g["t"].to_numpy(dtype=float))
-    if dt_s is not None:
-        elapsed.fill(dt_s)
     if (elapsed <= 0).any():
         raise ValueError("同一行程内的时间戳必须唯一")
+    if dt_s is not None and elapsed.size:
+        if not np.allclose(elapsed, elapsed[0]):
+            raise ValueError("不等间隔行程不能指定固定采样间隔")
+        elapsed.fill(dt_s)
     accel = np.diff(speed) / elapsed
     speeding = speed[:-1] > SPEEDING_THRESHOLD
     idle = (speed[:-1] < IDLE_SPEED) & (rpm[:-1] > 0)
@@ -90,7 +92,10 @@ def build_driving_features(trips: pd.DataFrame, dt_s: float | None = None) -> pd
     if not np.isfinite(samples).all() or (samples < 0).any():
         raise ValueError("时间和车速必须是非负有限数")
 
-    grouped: Any = trips.groupby(["VehId", "Trip"], sort=False, observed=True)
+    # 时间必须按数值排序，不能将文本时间 10 秒排在 2 秒之前。
+    grouped: Any = trips.assign(t=samples[:, 0]).groupby(
+        ["VehId", "Trip"], sort=False, observed=True
+    )
     trip_feats = grouped.apply(_trip_features, dt_s=dt_s, include_groups=False)
     by_vehicle = trip_feats.groupby("VehId", sort=False, observed=True)
     veh = by_vehicle.agg(
@@ -155,6 +160,10 @@ def selected_columns(
     X_train: pd.DataFrame, y_train: pd.Series, corr_threshold: float, min_variance: float
 ) -> list[str]:
     """只从本训练折推导保留列，供后续样本复用。"""
+    if not X_train.index.equals(y_train.index):
+        raise ValueError("特征选择的标签索引必须与样本一致")
+    if not 0 <= corr_threshold <= 1 or not np.isfinite(min_variance) or min_variance < 0:
+        raise ValueError("相关阈值必须在 [0, 1] 内，方差下限必须为非负有限数")
     kept = X_train.columns[X_train.var() > min_variance].tolist()
     if not kept:
         return []

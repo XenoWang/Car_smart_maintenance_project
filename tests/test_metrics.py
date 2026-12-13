@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from smart_maintenance.evaluate.metrics import (
@@ -98,3 +99,17 @@ def test_rejects_empty_grid_negative_cost_and_zero_bins() -> None:
         maintenance_cost([1], [0], cost_fn=-1)
     with pytest.raises(ValueError):
         expected_calibration_error([1], [0.1], n_bins=0)
+
+
+def test_metrics_refuse_misaligned_sample_identity() -> None:
+    labels = pd.Series([0, 1], index=["a", "b"])
+    reversed_rows = labels.iloc[::-1]
+    assert maintenance_cost(labels, labels.copy()) == (0.0, 0, 0)
+    with pytest.raises(ValueError, match="样本顺序"):
+        maintenance_cost(labels, reversed_rows)
+    with pytest.raises(ValueError, match="样本顺序"):
+        classification_summary(labels, labels, reversed_rows)
+    with pytest.raises(ValueError, match="样本顺序"):
+        expected_calibration_error(labels, reversed_rows)
+    with pytest.raises(ValueError, match="样本顺序"):
+        find_cost_optimal_threshold(labels, reversed_rows)

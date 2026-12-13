@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import copy
+
 import numpy as np
 import pandas as pd
 import shap
@@ -38,7 +40,6 @@ class ModuleWeightModel(BaseModel):
             warm_start=warm_start,
             n_jobs=-1,
         )
-        self._explainer: shap.TreeExplainer | None = None
         self._importance: dict[str, float] = {}
         self.threshold = 0.5  # 独立实验的决策阈值
 
@@ -56,7 +57,6 @@ class ModuleWeightModel(BaseModel):
         )
         self.model = forest.fit(X, y)
         self._feature_names = X.columns.copy()
-        self._explainer = None
         self._importance = {}
         return self
 
@@ -73,6 +73,7 @@ class ModuleWeightModel(BaseModel):
             raise RuntimeError("模型尚未训练, 无法增强训练; 请先 fit")
         if (
             not self.model.warm_start
+            or isinstance(n_estimators_add, bool)
             or not isinstance(n_estimators_add, (int, np.integer))
             or n_estimators_add <= 0
         ):
@@ -81,14 +82,16 @@ class ModuleWeightModel(BaseModel):
             np.unique(y), self.model.classes_
         ):
             raise ValueError("追加训练的特征顺序和类别集合必须与原模型一致")
-        if self.model.class_weight == "balanced":
+        # 既有树仅用于读取，隔离追加用的列表和训练参数，失败时不污染已拟合模型。
+        forest = copy(self.model)
+        forest.estimators_ = self.model.estimators_.copy()
+        if forest.class_weight == "balanced":
             # warm_start + 'balanced' 字符串会按新批次重估权重并告警,
             # 显式传入与类别分布一致的权重字典
-            weights = compute_class_weight("balanced", classes=self.model.classes_, y=y)
-            self.model.class_weight = dict(zip(self.model.classes_, weights, strict=True))
-        self.model.n_estimators += n_estimators_add
-        self.model.fit(X, y)
-        self._explainer = None
+            weights = compute_class_weight("balanced", classes=forest.classes_, y=y)
+            forest.class_weight = dict(zip(forest.classes_, weights, strict=True))
+        forest.n_estimators += n_estimators_add
+        self.model = forest.fit(X, y)
         self._importance = {}
         return self
 
@@ -96,6 +99,8 @@ class ModuleWeightModel(BaseModel):
         return (self.predict_proba(X)["pos"] >= self.threshold).astype(int).rename(None)
 
     def predict_proba(self, X: pd.DataFrame) -> pd.DataFrame:
+        if not X.columns.equals(self._training_columns()):
+            raise ValueError("预测样本的特征及顺序必须与训练时一致")
         return pd.DataFrame(self.model.predict_proba(X), index=X.index, columns=["neg", "pos"])
 
     def _training_columns(self) -> pd.Index:
@@ -118,11 +123,11 @@ class ModuleWeightModel(BaseModel):
             X = pd.DataFrame(np.zeros((1, len(names))), columns=names)
         if not X.columns.equals(self._training_columns()):
             raise ValueError("解释样本的特征及顺序必须与训练时一致")
-        if self._explainer is None:
-            # 占位样本不能同时作为唯一背景，否则所有差异必为零。
-            background = shap.utils.sample(X, sample) if len(X) > 1 else None
-            self._explainer = shap.TreeExplainer(self.model, background)
-        values = self._explainer.shap_values(X)
+        if not isinstance(sample, (int, np.integer)) or isinstance(sample, bool) or sample < 1:
+            raise ValueError("SHAP 背景样本数必须是正整数")
+        # 背景由本次输入和样本数决定，不沿用上次调用的解释器。
+        background = shap.utils.sample(X, sample) if len(X) > 1 else None
+        values = shap.TreeExplainer(self.model, background).shap_values(X)
         if isinstance(values, list):  # 二分类返回 [负类, 正类], 取正类
             values = values[1]
         elif values.ndim == 3 and values.shape[2] == 2:

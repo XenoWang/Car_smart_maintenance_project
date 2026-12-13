@@ -139,15 +139,17 @@ def recommend(
     )
     adj_km = schedule.base_interval_km * factor
     adj_months = schedule.base_interval_months * factor
+    if not all(isfinite(v) and v > 0 for v in (adj_km, adj_months)):
+        raise ValueError("调整后的周期必须是有限正数")
     due_km = km_since_service >= adj_km
     due_months = months_since_service >= adj_months
     due = due_km or due_months
     reason = "km" if due_km else ("months" if due_months else "")
     return Recommendation(
         module=schedule.module,
-        adjusted_interval_km=round(adj_km, 1),
-        adjusted_interval_months=round(adj_months, 1),
-        factor=round(factor, 4),
+        adjusted_interval_km=adj_km,
+        adjusted_interval_months=adj_months,
+        factor=factor,
         km_since_service=km_since_service,
         months_since_service=months_since_service,
         due=due,
@@ -163,6 +165,10 @@ def build_recommendation_table(
     months_since_service: float = 0.0,
 ) -> pd.DataFrame:
     """为不同驾驶评分生成分模块推荐周期对照表 (演示/报表用途)."""
+    if not schedules or not scores:
+        raise ValueError("演示表至少需要一个模块和一项评分")
+    if len(set(scores)) != len(scores) or len({s.module for s in schedules}) != len(schedules):
+        raise ValueError("演示表的模块和评分不能重复")
     rows = []
     for score in scores:
         for sch in schedules:

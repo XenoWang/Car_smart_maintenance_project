@@ -8,6 +8,7 @@ from smart_maintenance.recommend.policy import (
     ModuleSchedule,
     PolicyConfig,
     adjustment_factor,
+    build_recommendation_table,
     recommend,
 )
 
@@ -94,3 +95,18 @@ def test_gentle_driver_extends_recommendation() -> None:
     assert gentle.adjusted_interval_km > aggressive.adjusted_interval_km
     assert gentle.adjusted_interval_km <= 13000  # 上限 1.3× 基准
     assert aggressive.adjusted_interval_km >= 7000  # 下限 0.7× 基准
+
+
+def test_returned_interval_is_the_inclusive_decision_boundary() -> None:
+    schedule = ModuleSchedule("demo", 10000, 12, beta=0.6)
+    early = recommend(schedule, 0.2, POLICY, 0, 9.8)
+    assert early.adjusted_interval_months == pytest.approx(9.84)
+    assert not early.due
+    at_limit = recommend(schedule, 0.2, POLICY, 0, early.adjusted_interval_months)
+    assert at_limit.due and at_limit.due_reason == "months"
+
+
+@pytest.mark.parametrize("scores", [[], [0.5, 0.5]])
+def test_empty_or_ambiguous_demo_table_rejected(scores) -> None:
+    with pytest.raises(ValueError):
+        build_recommendation_table((ModuleSchedule("demo", 10000, 12),), scores, POLICY)

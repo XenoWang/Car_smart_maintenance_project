@@ -5,6 +5,8 @@
 # 本 notebook 回答: 数据长什么样、缺什么、目标是否平衡、哪些特征与保养需求相关.
 
 # %%
+import math
+
 import matplotlib.pyplot as plt
 import seaborn as sns
 
@@ -15,7 +17,8 @@ from smart_maintenance.data.preprocessing import report_missing
 sns.set_theme(style="whitegrid", palette="muted")
 
 # %%
-df = load_vehicle_maintenance(load_config(["data=vehicle_maintenance"]).data.path)
+cfg = load_config(["data=vehicle_maintenance"])
+df = load_vehicle_maintenance(cfg.data.path)
 print(f"shape: {df.shape}")
 df.head()
 
@@ -37,8 +40,9 @@ report_missing(df).head(10)
 
 # %%
 # 数值特征分布 (按目标分组)
-num_cols = df.select_dtypes("number").columns
-fig, axes = plt.subplots(3, 4, figsize=(16, 10))
+predictors = df.drop(columns=[cfg.data.target, *cfg.data.drop_columns], errors="ignore")
+num_cols = predictors.select_dtypes("number").columns
+fig, axes = plt.subplots(max(1, math.ceil(len(num_cols) / 4)), 4, figsize=(16, 10))
 for ax, col in zip(axes.flat, num_cols, strict=False):  # 子图数可能多于列数
     sns.histplot(data=df, x=col, hue="Need_Maintenance", ax=ax, kde=True)
 plt.tight_layout()
@@ -46,8 +50,8 @@ plt.show()
 
 # %%
 # 类别特征与目标的关系
-cat_cols = df.select_dtypes(exclude="number").columns
-fig, axes = plt.subplots(2, 4, figsize=(16, 8))
+cat_cols = predictors.select_dtypes(exclude="number").columns
+fig, axes = plt.subplots(max(1, math.ceil(len(cat_cols) / 4)), 4, figsize=(16, 8))
 for ax, col in zip(axes.flat, cat_cols, strict=False):  # 子图数可能多于列数
     sns.countplot(data=df, x=col, hue="Need_Maintenance", ax=ax)
     ax.tick_params(axis="x", rotation=45)
@@ -57,6 +61,6 @@ plt.show()
 # %%
 # 数值特征相关性
 plt.figure(figsize=(10, 8))
-sns.heatmap(df[num_cols].corr(), annot=True, fmt=".2f", cmap="RdBu_r", center=0)
+sns.heatmap(df.select_dtypes("number").corr(), annot=True, fmt=".2f", cmap="RdBu_r", center=0)
 plt.title("数值特征相关性")
 plt.show()

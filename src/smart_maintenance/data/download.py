@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import csv
 import inspect
 import os
 import re
@@ -17,6 +18,7 @@ import zipfile
 import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
+from io import TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -49,6 +51,9 @@ DIRECT_FILES = {
         "aps_failure.zip",
     ),
 }
+
+APS_FILES = ("aps_failure_training_set.csv", "aps_failure_test_set.csv")
+VED_PARTS = ("VED_DynamicData_Part1.7z", "VED_DynamicData_Part2.7z")
 
 # Git 仓库数据集: 名称 -> 仓库地址
 GIT_DATASETS = {
@@ -112,22 +117,41 @@ def _data_dir() -> Path:
     return Path(os.environ.get("SM_DATA_DIR", DATA_DIR))
 
 
-def _valid_download(path: Path) -> bool:
+def _valid_download(path: Path, required: tuple[str, ...] = ()) -> bool:
     if not path.is_file() or not path.stat().st_size:
         return False
     if path.suffix.lower() != ".zip":
         return True
     try:
         with zipfile.ZipFile(path) as archive:
-            return any(not f.is_dir() for f in archive.infolist()) and archive.testzip() is None
-    except (zipfile.BadZipFile, EOFError, zlib.error):
+            files = [f for f in archive.infolist() if not f.is_dir()]
+            names = {f.filename for f in files if f.file_size}
+            if not files or len({f.filename for f in files}) != len(files):
+                return False
+            if not names.issuperset(required) or archive.testzip() is not None:
+                return False
+            for name in required:
+                if name not in APS_FILES:
+                    continue
+                with archive.open(name) as raw, TextIOWrapper(raw, encoding="utf-8-sig") as stream:
+                    header = next((line for line in stream if line.startswith(("class,", '"class",'))), None)
+                    if header is None:
+                        return False
+                    columns = next(csv.reader([header]))
+                    sample = next((row for row in csv.reader(stream) if row), [])
+                    if len(sample) != len(columns):
+                        return False
+            return True
+    except (zipfile.BadZipFile, EOFError, zlib.error, UnicodeError, csv.Error):
         return False
 
 
-def download_file(url: str, dest: Path, timeout: int = 600) -> None:
+def download_file(
+    url: str, dest: Path, timeout: int = 600, *, required: tuple[str, ...] = ()
+) -> None:
     """完整接收并检查 ZIP 后才替换目标，失败时保留已有文件。"""
     dest = Path(dest)
-    if _valid_download(dest):
+    if _valid_download(dest, required):
         print(f"  [skip] {dest.name} 已存在")
         return
     print(f"  [get] {url}")
@@ -148,7 +172,7 @@ def download_file(url: str, dest: Path, timeout: int = 600) -> None:
                         f"  {done / 2**20:.0f}/{total / 2**20:.0f} MB ({done * 100 // total}%)",
                         flush=True,
                     )
-        if (total and done != total) or not _valid_download(temporary):
+        if (total and done != total) or not _valid_download(temporary, required):
             raise ValueError("下载长度不符或压缩包不完整")
     print(f"  [ok] {dest.name} {done / 2**20:.1f} MB")
 
@@ -156,12 +180,19 @@ def download_file(url: str, dest: Path, timeout: int = 600) -> None:
 def unzip_file(zip_path: Path, dest_dir: Path) -> None:
     print(f"  [unzip] {zip_path.name} -> {dest_dir.name}/")
     with zipfile.ZipFile(zip_path) as zf:
+        targets: dict[Path, zipfile.ZipInfo] = {}
+        root = dest_dir.resolve()
+        archive_path = zip_path.resolve()
         for member in zf.infolist():
             if member.is_dir():
                 continue
-            target = dest_dir / member.filename
-            if not target.resolve().is_relative_to(dest_dir.resolve()) or target == zip_path:
+            target = (root / member.filename).resolve()
+            if not target.is_relative_to(root) or target == archive_path or target in targets:
                 raise ValueError("压缩包内文件路径无效")
+            targets[target] = member
+        for target, member in targets.items():
+            if _matches_member(target, member.file_size, member.CRC):
+                continue
             with zf.open(member) as src, atomic_output(target) as temporary, temporary.open("wb") as f:
                 shutil.copyfileobj(src, f)
 
@@ -172,11 +203,30 @@ def _has_files(directory: Path, names: tuple[str, ...]) -> bool:
     )
 
 
+def _has_kaggle_data(directory: Path, names: tuple[str, ...]) -> bool:
+    if not _has_files(directory, names):
+        return False
+    if names[0].endswith(".csv"):
+        label = (
+            "Need_Maintenance"
+            if names == KAGGLE_FILES["vehicle-maintenance-data"]
+            else "Maintenance_Required"
+        )
+        try:
+            with (directory / names[0]).open(encoding="utf-8-sig", newline="") as stream:
+                reader = csv.reader(stream)
+                header = next(reader, [])
+                return label in header and len(next(reader, [])) == len(header)
+        except (UnicodeError, csv.Error):
+            return False
+    return True
+
+
 def download_kaggle(handle: str, dest_dir: Path) -> None:
     """优先 kaggle API, 无凭证时回退 kagglehub 免凭证下载."""
     dest_dir = Path(dest_dir)
     required = KAGGLE_FILES.get(dest_dir.name, ())
-    if _has_files(dest_dir, required):
+    if _has_kaggle_data(dest_dir, required):
         print(f"  [skip] {dest_dir.name} 已存在")
         return
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -198,7 +248,7 @@ def download_kaggle(handle: str, dest_dir: Path) -> None:
             else:
                 # 早期版本只返回缓存路径，path 参数是数据集内文件名。
                 source = Path(kagglehub.dataset_download(handle))
-        if required and not _has_files(source, required):
+        if required and not _has_kaggle_data(source, required):
             raise FileNotFoundError("下载结果缺少数据集必需文件")
         files = [path for path in source.rglob("*") if path.is_file()]
         if not files:
@@ -241,7 +291,7 @@ def _matches_member(path: Path, size: int, crc: int | None) -> bool:
 def extract_ved(data_dir: Path | None = None) -> None:
     """解压 VED 动态数据分卷 7z 到 data/VED/DynamicData/ (约 2.8GB)."""
     data_dir = Path(data_dir) if data_dir else _data_dir() / "VED" / "Data"
-    parts = [data_dir / f"VED_DynamicData_Part{i}.7z" for i in (1, 2)]
+    parts = [data_dir / name for name in VED_PARTS]
     if not all(part.is_file() for part in parts):
         raise FileNotFoundError("VED 动态数据需要 Part1 和 Part2 两个压缩包")
     out_dir = data_dir.parent / "DynamicData"
@@ -293,12 +343,11 @@ def download_all(only: list[str] | None = None, skip: list[str] | None = None) -
         print(f"\n== {name} (直链) ==")
         try:
             zip_path = data_dir / name / fname
-            download_file(url, zip_path)
+            if name == "scania-aps":
+                download_file(url, zip_path, required=APS_FILES)
+            else:
+                download_file(url, zip_path)
             unzip_file(zip_path, zip_path.parent)
-            if name == "scania-aps" and not _has_files(
-                zip_path.parent, ("aps_failure_training_set.csv", "aps_failure_test_set.csv")
-            ):
-                raise FileNotFoundError("压缩包未提供完整的 APS 训练和测试文件")
         except Exception as e:
             print(f"  [fail] {name}: {type(e).__name__}")
             failed.append(name)
@@ -319,6 +368,8 @@ def download_all(only: list[str] | None = None, skip: list[str] | None = None) -
         print(f"\n== {name} (git) ==")
         try:
             clone_git(name, url, data_dir / name)
+            if name == "VED" and not _has_files(data_dir / name / "Data", VED_PARTS):
+                raise FileNotFoundError("VED 仓库缺少动态数据压缩包")
         except subprocess.CalledProcessError as e:
             print(f"  [fail] {name}: git 返回 {e.returncode}")
             failed.append(name)

@@ -108,6 +108,7 @@ def load_scania_aps(
     train_path: str | Path, test_path: str | Path
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Scania APS: 171 维传感器 + class 标签 (缺失值以 'na' 表示)."""
+
     def read_table(path: str | Path) -> pd.DataFrame:
         skiprows = _find_header_row(Path(path))
         _check_header(path, skiprows)
@@ -128,6 +129,7 @@ def load_cmapss(dir_path: str | Path, subset: str = "FD001") -> dict[str, pd.Dat
     """C-MAPSS 子集: 返回 train/test/rul, 列名标准化 (unit/cycle/settings/s1..s21)."""
     dir_path = Path(dir_path)
     cols = ["unit", "cycle", "setting1", "setting2", "setting3"] + [f"s{i}" for i in range(1, 22)]
+
     def read_matrix(prefix: str, columns: list[str]) -> pd.DataFrame:
         frame = pd.read_csv(dir_path / f"{prefix}_{subset}.txt", sep=r"\s+", header=None)
         if len(frame.columns) != len(columns) or frame.isna().any().any():
@@ -147,7 +149,7 @@ def load_ved_dynamic(dynamic_dir: str | Path, weeks: int | None = None) -> pd.Da
     """拼接 VED 解压后的周级 CSV (weeks 限制读取周数, 便于快速验证)."""
     files = sorted(Path(dynamic_dir).glob("VED_*_week.csv"))
     if weeks is not None:
-        if weeks < 1:
+        if isinstance(weeks, bool) or not isinstance(weeks, int) or weeks < 1:
             raise ValueError("读取周数必须为正整数")
         files = files[:weeks]
     if not files:

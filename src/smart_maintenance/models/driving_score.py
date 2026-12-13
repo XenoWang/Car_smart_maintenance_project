@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from sklearn.base import clone
 from sklearn.linear_model import Ridge
 from sklearn.preprocessing import StandardScaler
 
@@ -43,8 +44,10 @@ class DrivingScoreModel(BaseModel):
         target = wear_index(X) if y is None else y
         if not np.isfinite(target.to_numpy(dtype=float)).all() or target.max() - target.min() <= 1e-9:
             raise ValueError("磨损目标必须有限且有差异，无法用常量目标评分")
-        x_scaled = self.scaler.fit_transform(X)
-        self.model.fit(x_scaled, target)
+        # 新样本拟合失败时，原模型必须继续使用原来的标准化参数。
+        scaler = clone(self.scaler)
+        model = clone(self.model).fit(scaler.fit_transform(X), target)
+        self.scaler, self.model = scaler, model
         self._target_min = float(target.min())
         self._target_max = float(target.max())
         return self

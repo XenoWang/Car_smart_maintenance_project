@@ -122,3 +122,22 @@ def test_ratios_weight_elapsed_time_without_crossing_trip_boundaries() -> None:
     assert pd.isna(stationary["harsh_brake_per_100km"])
     with pytest.raises(ValueError, match="时间戳"):
         build_driving_features(data.assign(t=0))
+    with pytest.raises(ValueError, match="时间戳"):
+        build_driving_features(data.assign(t=0), dt_s=1.0)
+    with pytest.raises(ValueError, match="不等间隔"):
+        build_driving_features(data, dt_s=1.0)
+
+
+def test_text_time_is_sorted_numerically() -> None:
+    trips = pd.DataFrame(
+        {
+            "VehId": 1,
+            "Trip": 2,
+            "t": ["10", "2", "0"],
+            "speed_kmh": [36, 36, 36],
+            "rpm": 1000,
+            "load": 5,
+            "ambient_temp": 15,
+        }
+    )
+    assert build_driving_features(trips).loc[1, "distance_km"] == pytest.approx(0.1)

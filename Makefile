@@ -2,7 +2,11 @@
 .PHONY: install data extract train evaluate recommend test lint format mlflow
 
 VENV := .venv
+ifeq ($(OS),Windows_NT)
 PY := $(VENV)/Scripts/python
+else
+PY := $(VENV)/bin/python
+endif
 
 install:          ## 安装开发依赖 (可编辑模式)
 	$(PY) -m pip install -e ".[dev,notebook,download]"

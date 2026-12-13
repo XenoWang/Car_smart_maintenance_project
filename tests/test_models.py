@@ -67,6 +67,9 @@ def test_feature_contributions_follow_the_refitted_forest() -> None:
     second = pd.DataFrame({"a": 0, "b": labels})
     model = ModuleWeightModel(n_estimators=5, warm_start=False).fit(first, labels)
     assert model.module_weights(first) == pytest.approx({"a": 1.0, "b": 0.0})
+    # 解释样本与本次背景都是全零，没有可归一化的差异。
+    with pytest.raises(ValueError, match="归一化"):
+        model.module_weights(first.loc[labels == 0])
     model.fit(second, labels)
     assert model.module_weights(second) == pytest.approx({"a": 0.0, "b": 1.0})
     with pytest.raises(ValueError, match="warm_start"):
@@ -114,3 +117,40 @@ def test_survival_named_array_uses_step_integral() -> None:
     # 三个相同风险个体，首次事件的累计风险为 1/3，直到第 5 天才再次变化。
     expected = 2 + 3 * math.exp(-1 / 3)
     assert model.expected_time_to_service(data).tolist() == pytest.approx([expected] * 3)
+
+
+def test_failed_increment_does_not_consume_the_next_tree_budget() -> None:
+    labels = pd.Series([0, 1] * 24)
+    data = pd.DataFrame({0: labels, 1: 0})
+    model = ModuleWeightModel(n_estimators=5, class_weight=None).fit(data, labels)
+    with pytest.raises(ValueError, match="特征"):
+        model.predict(data[[1, 0]])
+    with pytest.raises(ValueError):
+        model.incremental_fit(data.iloc[:-1], labels, 3)
+    assert model.n_estimators_trained == 5
+    model.incremental_fit(data, labels, 2)
+    assert model.n_estimators_trained == 7
+    assert model.predict(data).tolist() == labels.tolist()
+
+
+def test_failed_score_refit_preserves_predictions_and_rejects_wrong_model(tmp_path: Path) -> None:
+    data = pd.DataFrame({"signal": [0.0, 1.0, 2.0, 3.0]})
+    model = DrivingScoreModel().fit(data, pd.Series([0.0, 0.25, 0.75, 1.0]))
+    before = model.predict(data)
+    assert before.iloc[0] > before.iloc[-1]
+    with pytest.raises(ValueError):
+        model.fit(data + 1000, pd.Series([0.0, 1.0]))
+    pd.testing.assert_series_equal(model.predict(data), before)
+    destination = tmp_path / "driver.joblib"
+    model.save(destination)
+    with pytest.raises(TypeError, match="类型不匹配"):
+        SurvivalModel.load(destination)
+
+
+def test_failed_cox_refit_preserves_fitted_schema_and_time_grid() -> None:
+    data = pd.DataFrame({"age": [0.0, 1.0, 2.0]})
+    labels = pd.DataFrame({"duration": [4, 8, 12], "event": [1, 0, 0]})
+    model = SurvivalModel().fit(data, labels)
+    with pytest.raises(ValueError):
+        model.fit(data.rename(columns={"age": "other"}), labels.assign(event=0))
+    assert model.expected_time_to_service(data).tolist() == [4.0, 4.0, 4.0]

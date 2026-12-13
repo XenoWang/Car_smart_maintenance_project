@@ -100,6 +100,25 @@ def test_aps_folds_official_rows_and_cost(tmp_path: Path, monkeypatch) -> None:
     )
     bundle = joblib.load(directory / "model.joblib")
     assert bundle.predict(official[["sensor"]]).tolist() == [0, 1, 1, 0, 1]
+    evaluate(cfg)
+    # 计分正确、行数合理但不属于本次运行的报告也必须拒绝。
+    report = directory / "metrics.json"
+    saved_report = report.read_bytes()
+    assert json.loads(saved_report) == {
+        "n_false_positives": 2,
+        "n_false_negatives": 1,
+        "total_cost": 520,
+    }
+    replaced = {"n_false_positives": 1, "n_false_negatives": 1, "total_cost": 510}
+    try:
+        report.write_text(json.dumps(replaced), encoding="utf-8")
+        with pytest.raises(ValueError, match="摘要"):
+            evaluate(cfg)
+        report.write_text(json.dumps({**replaced, "total_cost": 511}), encoding="utf-8")
+        with pytest.raises(ValueError, match="总分"):
+            evaluate(cfg)
+    finally:
+        report.write_bytes(saved_report)
 
 
 def test_non_aps_only_counts_and_preserves_old_artifacts(tmp_path: Path) -> None:
@@ -136,6 +155,15 @@ def test_aps_rejects_duplicate_table_and_underpopulated_folds(tmp_path: Path) ->
     table.to_csv(cfg.data.test_path, index=False)
     with pytest.raises(ValueError, match="完全相同"):
         run(cfg)
+    table.iloc[::-1][["sensor", "class"]].astype({"sensor": float}).to_csv(
+        cfg.data.test_path, index=False
+    )
+    with pytest.raises(ValueError, match="完全相同"):
+        run(cfg)
+    cfg.data.target = "sensor"
+    with pytest.raises(ValueError, match="class"):
+        run(cfg)
+    cfg.data.target = "class"
     table.iloc[:4].to_csv(cfg.data.train_path, index=False)
     with pytest.raises(ValueError, match="折数"):
         run(cfg)
@@ -166,7 +194,46 @@ def test_report_identity_and_incomplete_run(tmp_path: Path, monkeypatch) -> None
         manifest.write_text(json.dumps({**identity, key: "elsewhere"}), encoding="utf-8")
         with pytest.raises(ValueError, match="不匹配"):
             evaluate(cfg)
+    # JSON 布尔值在 Python 中属于整数子类，但不属于数值阈值。
+    for invalid in (None, False, True, "0.5", -0.01, 1.01):
+        manifest.write_text(json.dumps({**identity, "threshold": invalid}), encoding="utf-8")
+        with pytest.raises(ValueError, match="阈值"):
+            evaluate(cfg)
     assert len(messages) == 1
+    for endpoint in (0, 1):
+        manifest.write_text(json.dumps({**identity, "threshold": endpoint}), encoding="utf-8")
+        evaluate(cfg)
+    assert [message["threshold"] for message in messages] == [0.5, 0, 1]
     cfg.model.name = "survival"
     with pytest.raises(ValueError, match="仅支持"):
         evaluate(cfg)
+
+
+def test_real_category_named_missing_remains_distinct_after_roundtrip(tmp_path: Path) -> None:
+    # 三种特殊输入分别是空值、同名文本和带转义前缀的文本。
+    raw = pd.DataFrame({"kind": [None, "missing", r"\missing", "regular"]}, index=[2, 4, 7, 8])
+    labels = pd.Series([0, 1, 0, 1], index=raw.index)
+    encoder = BaselineFeatures(0.5, 0.0, 1.0)
+    with pytest.raises(ValueError, match="标签索引"):
+        encoder.fit(raw, labels.iloc[::-1])
+    encoder.fit(raw, labels)
+    dest = tmp_path / "categories.joblib"
+    joblib.dump(encoder, dest)
+    encoded = joblib.load(dest).transform(raw)
+    assert encoded.shape == (4, 4)
+    assert encoded.index.equals(raw.index)
+    assert encoded.sum(axis=0).tolist() == [1] * 4
+    assert encoded.sum(axis=1).tolist() == [1] * 4
+
+
+def test_reject_single_class_in_internal_holdout(tmp_path: Path) -> None:
+    cfg = load_config(["data=logistics", "model.split.test_size=0.1"])
+    cfg.paths.artifacts_dir = str(tmp_path / "artifacts")
+    cfg.data.path = str(tmp_path / "imbalanced.csv")
+    # 2 个正例按 90% 训练比例取整后都会落在训练集。
+    pd.DataFrame({"signal": range(100), "Maintenance_Required": [0] * 98 + [1, 1]}).to_csv(
+        cfg.data.path, index=False
+    )
+    with pytest.raises(ValueError, match="留出集缺少"):
+        run(cfg)
+    assert not (tmp_path / "artifacts").exists()

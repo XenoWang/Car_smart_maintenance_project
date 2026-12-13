@@ -79,6 +79,45 @@ def test_kagglehub_destination_and_missing_dataset_file(tmp_path: Path, monkeypa
     assert api.dataset_download_files.call_count == 2
 
 
+def test_incomplete_aps_archive_cannot_mix_with_previous_files(tmp_path: Path, monkeypatch) -> None:
+    directory = tmp_path / "nested/data/scania-aps"
+    directory.mkdir(parents=True)
+    previous = directory / "aps_failure_test_set.csv"
+    previous.write_bytes(b"class,x\nneg,7\n")
+    # 压缩结构正常，但只有训练表。目标目录中已有旧测试表不能使此次下载成功。
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr("aps_failure_training_set.csv", b"class,x\npos,4\n")
+    response = io.BytesIO(stream.getvalue())
+    response.headers = {}
+    opener = Mock()
+    opener.open.return_value = response
+    monkeypatch.setattr(download.urllib.request, "build_opener", lambda *args: opener)
+    assert download.download_all(only=["scania-aps"]) == ["scania-aps"]
+    assert previous.read_bytes() == b"class,x\nneg,7\n"
+    assert list(directory.iterdir()) == [previous]
+
+
+def test_ved_checkout_without_parts_is_not_complete(tmp_path: Path) -> None:
+    (tmp_path / "nested/data/VED/.git").mkdir(parents=True)
+    assert download.download_all(only=["VED"]) == ["VED"]
+
+
+def test_header_only_kaggle_cache_is_replaced(tmp_path: Path, monkeypatch) -> None:
+    name = "vehicle-maintenance-data"
+    file = tmp_path / "nested/data" / name / "vehicle_maintenance_data.csv"
+    file.parent.mkdir(parents=True)
+    file.write_bytes(b"Need_Maintenance\n")
+
+    def provide_dataset(handle, *, path, unzip):
+        (Path(path) / file.name).write_bytes(b"Need_Maintenance\n0\n")
+
+    api = SimpleNamespace(dataset_download_files=provide_dataset)
+    monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api))
+    assert download.download_all(only=[name]) == []
+    assert file.read_bytes() == b"Need_Maintenance\n0\n"
+
+
 def test_ved_repairs_partial_extraction_and_requires_both_parts(tmp_path: Path) -> None:
     data = tmp_path / "nested/data/VED/Data"
     data.mkdir(parents=True)

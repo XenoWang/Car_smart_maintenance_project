@@ -33,4 +33,7 @@ class BaseModel(ABC):
 
     @classmethod
     def load(cls, path: Path | str) -> BaseModel:
-        return load_artifact(path)
+        model = load_artifact(path)
+        if not isinstance(model, cls):
+            raise TypeError(f"模型类型不匹配，期望 {cls.__name__}，实际 {type(model).__name__}")
+        return model

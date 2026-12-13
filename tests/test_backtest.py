@@ -81,3 +81,25 @@ def test_same_breakdown_can_change_penalty_without_disappearing(policy: PolicyCo
         run_backtest(events.assign(is_breakdown=[2, 0]), schedules, scores, policy)
     with pytest.raises(ValueError, match="日期"):
         run_backtest(events.assign(date=[pd.NaT, pd.NaT]), schedules, scores, policy)
+
+
+def test_count_only_vehicles_with_known_modules(policy: PolicyConfig) -> None:
+    events = pd.DataFrame(
+        {
+            "vehicle_id": ["included", "unrelated"],
+            "module": ["example", "unknown"],
+            "date": ["2026-01-01", "2026-02-01"],
+            "odometer": [1000, 2000],
+            "is_breakdown": [0, 0],
+        }
+    )
+    schedules = (ModuleSchedule("example", 10000, 12),)
+    scores = pd.Series({"included": 0.5})
+    result = run_backtest(events, schedules, scores, policy)
+    assert result.n_vehicles == 1
+    assert result.cost_base == result.cost_policy == 10
+    assert run_backtest(events.iloc[1:], schedules, scores, policy).n_vehicles == 0
+    with pytest.raises(ValueError, match="日期"):
+        run_backtest(events.assign(date=20260101), schedules, scores, policy)
+    with pytest.raises(ValueError, match="里程"):
+        run_backtest(events.assign(odometer=True), schedules, scores, policy)

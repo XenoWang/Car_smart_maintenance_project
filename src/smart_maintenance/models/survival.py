@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from sklearn.base import clone
 from sksurv.linear_model import CoxPHSurvivalAnalysis
 from sksurv.util import Surv
 
@@ -45,7 +46,7 @@ class SurvivalModel(BaseModel):
         if durations.ndim != 1 or not np.isfinite(durations).all() or (durations < 0).any():
             raise ValueError("观测时间必须是非负有限数")
         y_arr = Surv.from_arrays(events.astype(bool), durations, name_time="duration")
-        self.model.fit(X, y_arr)
+        self.model = clone(self.model).fit(X, y_arr)
         self._time_grid = np.unique(y_arr["duration"][y_arr["event"]])
         return self
 

@@ -10,6 +10,18 @@ from sklearn.preprocessing import OneHotEncoder
 POSITIVE_LABELS = {"pos", "positive", "yes", "true", "1"}
 
 
+def category_values(values: pd.Series) -> pd.Series:
+    """为缺失值保留专用标记，同时区分同名真实类别及转义前缀。"""
+    text = values.astype("string")
+    escaped = (text == "missing") | text.str.startswith("\\")
+    return text.mask(escaped.fillna(False), "\\" + text).fillna("missing").astype(str)
+
+
+def category_name(feature: str, category: str) -> str:
+    """保留最后一个下划线作分隔符，避免不同字段和类别拼出同名列。"""
+    return feature + "_" + category.replace("%", "%25").replace("_", "%5F")
+
+
 def report_missing(df: pd.DataFrame) -> pd.Series:
     """各列缺失率 (降序)."""
     return df.isna().mean().sort_values(ascending=False)
@@ -30,11 +42,11 @@ def clip_outliers_iqr(
 ) -> pd.DataFrame:
     """IQR 截断: 数值列超出 [Q1 - k·IQR, Q3 + k·IQR] 的值截断到边界."""
     df = df.copy()
-    cols = columns or df.select_dtypes(include=[np.number]).columns.tolist()
+    cols = df.select_dtypes(include=[np.number]).columns.tolist() if columns is None else columns
     for col in cols:
         q1, q3 = df[col].quantile(0.25), df[col].quantile(0.75)
         iqr = q3 - q1
-        if iqr > 0:
+        if pd.notna(iqr) and iqr > 0:
             df[col] = df[col].clip(float(q1 - k * iqr), float(q3 + k * iqr))
     return df
 
@@ -62,11 +74,16 @@ def build_model_matrix(
 
     categorical = df[categorical_cols].copy() if categorical_cols else pd.DataFrame(index=df.index)
     if not categorical.empty:
-        cat_imputed = categorical.astype("string").fillna("missing")
-        encoder = OneHotEncoder(handle_unknown="ignore", sparse_output=False, dtype=float)
+        cat_imputed = categorical.apply(category_values)
+        encoder = OneHotEncoder(
+            handle_unknown="ignore",
+            sparse_output=False,
+            dtype=float,
+            feature_name_combiner=category_name,
+        )
         encoded = encoder.fit_transform(cat_imputed)
         cat_df = pd.DataFrame(encoded, index=df.index, columns=encoder.get_feature_names_out())
-        return pd.concat([numeric, cat_df], axis=1)
+        return pd.concat([numeric, cat_df], axis=1, verify_integrity=True)
     return numeric
 
 

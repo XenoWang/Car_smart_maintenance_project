@@ -13,6 +13,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
 
 from smart_maintenance.data.features import selected_columns
+from smart_maintenance.data.preprocessing import category_name, category_values
 
 
 class BaselineFeatures(TransformerMixin, BaseEstimator):
@@ -31,23 +32,35 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
             raise ValueError(f"缺少分类输入字段: {list(absent)}")
         frame = X.loc[:, self.input_columns_].copy()
         for col in self.category_columns_:
-            frame[col] = frame[col].astype("string").fillna("missing").astype(str)
+            if getattr(self, "escape_categories_", False):
+                frame[col] = category_values(frame[col])
+            else:  # 老模型仍沿用拟合时的类别编码。
+                frame[col] = frame[col].astype("string").fillna("missing").astype(str)
         return frame
 
     def fit(self, X: pd.DataFrame, y: pd.Series | np.ndarray) -> BaselineFeatures:
         if not X.columns.is_unique:
             raise ValueError("分类输入包含重名字段")
+        if isinstance(y, pd.Series) and not X.index.equals(y.index):
+            raise ValueError("分类标签索引必须与训练样本一致")
+        if not 0 <= self.missing_threshold <= 1:
+            raise ValueError("缺失率阈值必须在 [0, 1] 内")
         missing = X.isna().mean()
         self.input_columns_ = X.columns[(missing <= self.missing_threshold) & (missing < 1)]
         retained = X.loc[:, self.input_columns_]
         numeric = retained.select_dtypes(include="number").columns.tolist()
         self.category_columns_ = [c for c in retained.columns if c not in numeric]
+        self.escape_categories_ = True
         self.encoder_ = ColumnTransformer(
             [
                 ("numeric", SimpleImputer(strategy="median"), numeric),
                 (
                     "category",
-                    OneHotEncoder(handle_unknown="ignore", sparse_output=False),
+                    OneHotEncoder(
+                        handle_unknown="ignore",
+                        sparse_output=False,
+                        feature_name_combiner=category_name,
+                    ),
                     self.category_columns_,
                 ),
             ]

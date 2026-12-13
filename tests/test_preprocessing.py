@@ -55,3 +55,13 @@ def test_prepare_binary_dataset(vehicle_df: pd.DataFrame) -> None:
     assert y.isin([0, 1]).all()
     assert "Need_Maintenance" not in X.columns
     assert X.isna().sum().sum() == 0  # 中位数填充后无缺失
+
+
+def test_category_boundaries_do_not_create_the_same_column() -> None:
+    # 直接用下划线拼接时，a 和 a_b 两列都可能生成 a_b_c。
+    raw = pd.DataFrame({"a": ["b_c", "other", "b_c"], "a_b": ["other", "c", "c"]})
+    matrix = build_model_matrix(raw, [], ["a", "a_b"])
+    assert matrix.columns.is_unique
+    assert matrix.shape == (3, 4)
+    assert matrix.sum(axis=1).tolist() == [2, 2, 2]
+    assert len(matrix.drop_duplicates()) == 3

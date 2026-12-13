@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from math import isfinite
+from numbers import Real
 from typing import TypeAlias
 
 import numpy as np
@@ -10,6 +12,15 @@ from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_sco
 
 Labels: TypeAlias = np.ndarray | list[int] | pd.Series
 Scores: TypeAlias = np.ndarray | list[float] | pd.Series
+
+
+def _check_pair(left: Labels, right: Labels | Scores) -> None:
+    if (
+        isinstance(left, pd.Series)
+        and isinstance(right, pd.Series)
+        and not left.index.equals(right.index)
+    ):
+        raise ValueError("带索引的真值与预测必须按相同的样本顺序配对")
 
 
 def _binary(values: Labels, size: int | None = None) -> np.ndarray:
@@ -31,7 +42,10 @@ def _probabilities(values: Scores, size: int | None = None) -> np.ndarray:
 
 
 def _validate_costs(cost_fp: float, cost_fn: float) -> None:
-    if not all(np.isfinite(v) and v >= 0 for v in (cost_fp, cost_fn)):
+    if not all(
+        isinstance(v, Real) and not isinstance(v, bool) and isfinite(v) and v >= 0
+        for v in (cost_fp, cost_fn)
+    ):
         raise ValueError("误报和漏报权重必须是非负有限数")
 
 
@@ -46,6 +60,7 @@ def maintenance_cost(
     Returns:
         (总成本, 误检数, 漏检数)
     """
+    _check_pair(y_true, y_pred)
     y_true = _binary(y_true)
     y_pred = _binary(y_pred, len(y_true))
     _validate_costs(cost_fp, cost_fn)
@@ -60,6 +75,9 @@ def classification_summary(
     y_score: Scores | None = None,
 ) -> dict[str, float]:
     """二分类指标摘要 (精确率/召回率/F1/AUC)."""
+    _check_pair(y_true, y_pred)
+    if y_score is not None:
+        _check_pair(y_true, y_score)
     y_true = _binary(y_true)
     y_pred = _binary(y_pred, len(y_true))
     summary = {
@@ -78,9 +96,10 @@ def expected_calibration_error(
     y_true: Labels, y_score: Scores, n_bins: int = 10
 ) -> float:
     """期望校准误差 (ECE): 预测概率与真实频率的加权平均偏差."""
+    _check_pair(y_true, y_score)
     y_true = _binary(y_true)
     y_score = _probabilities(y_score, len(y_true))
-    if not isinstance(n_bins, (int, np.integer)) or n_bins < 1:
+    if not isinstance(n_bins, (int, np.integer)) or isinstance(n_bins, bool) or n_bins < 1:
         raise ValueError("分箱数必须为正整数")
     bins = np.linspace(0.0, 1.0, n_bins + 1)
     indices = np.digitize(y_score, bins[1:-1])
@@ -102,12 +121,13 @@ def find_cost_optimal_threshold(
 ) -> tuple[float, float]:
     """在训练集或折外预测上选择阈值，判正条件为概率大于等于阈值。
 
-    未指定候选时覆盖 [0, 1] 内所有不同决策，并列时选最小阈值。
+    未指定候选时用观测分数和端点覆盖 [0, 1] 内的不同决策，并列时选最小候选。
     显式传入网格时仅比较该网格，并列时沿用传入顺序。
 
     Returns:
         (最优阈值, 该阈值下的总成本)
     """
+    _check_pair(y_true, y_score)
     labels = _binary(y_true)
     scores = _probabilities(y_score, len(labels))
     _validate_costs(cost_fp, cost_fn)

@@ -65,7 +65,10 @@ def run_backtest(
     if missing:
         raise KeyError(f"history 缺少列 {missing}")
 
-    if not all(isfinite(v) and v >= 0 for v in (cost_fp, cost_fn)):
+    if not all(
+        isinstance(v, Real) and not isinstance(v, bool) and isfinite(v) and v >= 0
+        for v in (cost_fp, cost_fn)
+    ):
         raise ValueError("演示罚分必须是非负有限数")
     if not scores.index.is_unique:
         raise ValueError("每辆车只能提供一项期初评分")
@@ -74,13 +77,18 @@ def run_backtest(
     schedule_by_module = {s.module: s for s in schedules}
     if len(schedule_by_module) != len(schedules):
         raise ValueError("保养模块不能重复")
-    result = BacktestResult(n_vehicles=int(history["vehicle_id"].nunique()))
     events = history.loc[history["module"].isin(schedule_by_module)].copy()
+    result = BacktestResult(n_vehicles=int(events["vehicle_id"].nunique()))
     if events.empty:
         return result
+    # 数字日期会被 pandas 解读为纳秒，导致相隔数月的事件看起来发生在同一天。
+    if events["date"].map(lambda value: isinstance(value, Real)).any():
+        raise ValueError("事件日期请使用日期对象或日期字符串，不接受无单位数字")
     events["date"] = pd.to_datetime(events["date"], errors="raise")
     if events["date"].isna().any() or not events["is_breakdown"].isin([0, 1]).all():
         raise ValueError("事件日期不能为空，故障标记必须是 0 或 1")
+    if events["odometer"].map(lambda value: isinstance(value, bool)).any():
+        raise ValueError("里程表读数不能是布尔值")
     events["odometer"] = pd.to_numeric(events["odometer"], errors="raise")
     if events["odometer"].isna().any() or not events["odometer"].map(
         lambda km: isfinite(km) and km >= 0
