@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 
 from smart_maintenance.evaluate.backtest import run_backtest
-from smart_maintenance.recommend.policy import PolicyConfig
+from smart_maintenance.recommend.policy import ModuleSchedule, PolicyConfig
 
 
 def test_backtest_consistency(
@@ -15,9 +15,9 @@ def test_backtest_consistency(
     scores = pd.Series({"v0": 0.2, "v1": 0.5, "v2": 0.8})
     result = run_backtest(maintenance_history, schedules, scores, policy)
     assert result.n_vehicles == 3
-    assert result.cost_base >= 0 and result.cost_policy >= 0
-    d = result.to_dict()
-    assert d["cost_saving"] == pytest.approx(result.cost_base - result.cost_policy)
+    # 每车 16 个事件中有 3 次故障未到期，其余 13 次都是未到期保养。
+    assert result.cost_base == result.cost_policy == 390
+    assert result.to_dict()["cost_saving"] == 0
 
 
 def test_missing_columns_raises(schedules: tuple, policy: PolicyConfig) -> None:
@@ -40,7 +40,7 @@ def test_unknown_module_ignored(
                         "module": "unknown",
                         "date": pd.Timestamp("2026-06-01"),
                         "odometer": 100.0,
-                        "is_breakdown": 1,
+                        "is_breakdown": 0,
                     }
                 ]
             ),
@@ -49,3 +49,35 @@ def test_unknown_module_ignored(
     )
     result = run_backtest(history, schedules, scores, policy)
     assert result.n_vehicles == 3
+    assert result.cost_base == result.cost_policy == 390
+    assert result.n_services_base == result.n_services_policy == 0
+    assert result.n_breakdowns_base == result.n_breakdowns_policy == 0
+
+
+def test_same_breakdown_can_change_penalty_without_disappearing(policy: PolicyConfig) -> None:
+    # 首次保养两边各 7 分。随后 11000 km 处的同一次故障仅触发 10000 km 基线。
+    events = pd.DataFrame(
+        {
+            "vehicle_id": "v",
+            "module": "example",
+            "date": ["2026-02-01", "2026-01-01"],
+            "odometer": [11500, 500],
+            "is_breakdown": [1, 0],
+        }
+    )
+    schedules = (ModuleSchedule("example", 10000, 12, beta=0.6),)
+    scores = pd.Series({"v": 1.0})
+    result = run_backtest(events, schedules, scores, policy, cost_fp=7, cost_fn=80)
+    assert (result.cost_base, result.cost_policy, result.cost_saving) == (87, 7, 80)
+    assert (result.n_breakdowns_base, result.n_breakdowns_policy) == (1, 0)
+    with pytest.raises(ValueError, match="回退"):
+        run_backtest(events.assign(odometer=[400, 500]), schedules, scores, policy)
+    with pytest.raises(ValueError, match="评分"):
+        run_backtest(events, schedules, pd.Series(dtype=float), policy)
+    for invalid in ("0.5", True, pd.NA, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match=r"评分|score"):
+            run_backtest(events, schedules, pd.Series({"v": invalid}), policy)
+    with pytest.raises(ValueError, match="故障标记"):
+        run_backtest(events.assign(is_breakdown=[2, 0]), schedules, scores, policy)
+    with pytest.raises(ValueError, match="日期"):
+        run_backtest(events.assign(date=[pd.NaT, pd.NaT]), schedules, scores, policy)

@@ -35,12 +35,12 @@ def clip_outliers_iqr(
         q1, q3 = df[col].quantile(0.25), df[col].quantile(0.75)
         iqr = q3 - q1
         if iqr > 0:
-            df[col] = df[col].clip(q1 - k * iqr, q3 + k * iqr)
+            df[col] = df[col].clip(float(q1 - k * iqr), float(q3 + k * iqr))
     return df
 
 
 def binarize_target(y: pd.Series) -> pd.Series:
-    """目标列二值化: 数值列直接转 int, 文本列按正类词表匹配."""
+    """仅接受已知二分类标签，缺失或未知值直接报错。"""
     if pd.api.types.is_numeric_dtype(y):
         if not y.isin([0, 1]).all():
             raise ValueError("数值标签必须为 0 或 1")
@@ -55,13 +55,14 @@ def build_model_matrix(
     df: pd.DataFrame, numeric_cols: list[str], categorical_cols: list[str]
 ) -> pd.DataFrame:
     """构造模型输入矩阵: 数值列中位数填充, 类别列 one-hot (未知类别归零)."""
-    numeric = df[numeric_cols].copy() if numeric_cols else pd.DataFrame(index=df.index)
+    numeric = df[numeric_cols].copy()
     if not numeric.empty:
-        numeric[:] = SimpleImputer(strategy="median").fit_transform(numeric)
+        imputed = SimpleImputer(strategy="median", keep_empty_features=True).fit_transform(numeric)
+        numeric = pd.DataFrame(imputed, index=df.index, columns=numeric_cols)
 
     categorical = df[categorical_cols].copy() if categorical_cols else pd.DataFrame(index=df.index)
     if not categorical.empty:
-        cat_imputed = categorical.fillna("missing")
+        cat_imputed = categorical.astype("string").fillna("missing")
         encoder = OneHotEncoder(handle_unknown="ignore", sparse_output=False, dtype=float)
         encoded = encoder.fit_transform(cat_imputed)
         cat_df = pd.DataFrame(encoded, index=df.index, columns=encoder.get_feature_names_out())
@@ -80,10 +81,8 @@ def prepare_binary_dataset(
     Returns:
         (X, y): X 为数值+one-hot 的建模矩阵, y 为 0/1 目标.
     """
-    df = drop_high_missing(df, threshold=missing_threshold)
-    df = df.drop(columns=[c for c in drop_columns if c in df.columns])
     y = binarize_target(df[target])
-    X = df.drop(columns=[target])
+    X = drop_high_missing(df.drop(columns=[target, *drop_columns], errors="ignore"), missing_threshold)
     numeric_cols = X.select_dtypes(include=[np.number]).columns.tolist()
     categorical_cols = X.select_dtypes(exclude=[np.number]).columns.tolist()
     X = build_model_matrix(X, numeric_cols, categorical_cols)

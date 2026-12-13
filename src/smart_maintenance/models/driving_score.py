@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 from sklearn.linear_model import Ridge
 from sklearn.preprocessing import StandardScaler
@@ -18,7 +19,7 @@ from smart_maintenance.models.registry import BaseModel
 
 
 class DrivingScoreModel(BaseModel):
-    """岭回归 0-1 驾驶行为评分."""
+    """岭回归车辆使用评分。车辆汇总数据不标识具体驾驶员。"""
 
     name = "driving_score"
 
@@ -40,6 +41,8 @@ class DrivingScoreModel(BaseModel):
             y: 回归目标; 缺省时用领域规则合成的磨损指数.
         """
         target = wear_index(X) if y is None else y
+        if not np.isfinite(target.to_numpy(dtype=float)).all() or target.max() - target.min() <= 1e-9:
+            raise ValueError("磨损目标必须有限且有差异，无法用常量目标评分")
         x_scaled = self.scaler.fit_transform(X)
         self.model.fit(x_scaled, target)
         self._target_min = float(target.min())
@@ -51,7 +54,9 @@ class DrivingScoreModel(BaseModel):
         x_scaled = self.scaler.transform(X)
         raw = pd.Series(self.model.predict(x_scaled), index=X.index)
         span = self._target_max - self._target_min
-        norm = (raw - self._target_min) / span if span > 1e-9 else raw * 0.0
+        if not np.isfinite(span) or span <= 1e-9:
+            raise ValueError("目标范围无效，无法评分")
+        norm = (raw - self._target_min) / span
         return (1 - norm).clip(0, 1)
 
     def predict(self, X: pd.DataFrame) -> pd.Series:

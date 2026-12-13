@@ -8,13 +8,14 @@
 import matplotlib.pyplot as plt
 import seaborn as sns
 
+from smart_maintenance.config import load_config
 from smart_maintenance.data.loaders import load_vehicle_maintenance
 from smart_maintenance.data.preprocessing import report_missing
 
 sns.set_theme(style="whitegrid", palette="muted")
 
 # %%
-df = load_vehicle_maintenance("data/vehicle-maintenance-data/vehicle_maintenance_data.csv")
+df = load_vehicle_maintenance(load_config(["data=vehicle_maintenance"]).data.path)
 print(f"shape: {df.shape}")
 df.head()
 
@@ -45,7 +46,7 @@ plt.show()
 
 # %%
 # 类别特征与目标的关系
-cat_cols = df.select_dtypes("object").columns
+cat_cols = df.select_dtypes(exclude="number").columns
 fig, axes = plt.subplots(2, 4, figsize=(16, 8))
 for ax, col in zip(axes.flat, cat_cols, strict=False):  # 子图数可能多于列数
     sns.countplot(data=df, x=col, hue="Need_Maintenance", ax=ax)

@@ -29,8 +29,15 @@ def data() -> None:
     """下载缺失数据集并解压 VED 分卷."""
     from smart_maintenance.data.download import download_all, extract_ved
 
-    download_all()
-    extract_ved()
+    failed = download_all()
+    if "VED" not in failed:
+        try:
+            extract_ved()
+        except Exception as exc:
+            typer.echo(f"VED 解压失败 ({type(exc).__name__})", err=True)
+            failed.append("VED")
+    if failed:
+        raise typer.Exit(code=1)
 
 
 @app.command()

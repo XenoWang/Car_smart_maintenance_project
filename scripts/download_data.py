@@ -1,4 +1,4 @@
-"""数据下载入口 (等价于 `smart-maintenance data`).
+"""数据下载入口。VED 下载后需另运行 scripts/extract_ved.py。
 
 用法:
     python scripts/download_data.py               # 下载全部可自动化数据集
@@ -8,19 +8,20 @@
 """
 from __future__ import annotations
 
-import sys
+import argparse
 
 from smart_maintenance.data.download import download_all
 
 
 def main() -> None:
-    only, skip = None, None
-    args = sys.argv[1:]
-    if "--only" in args:
-        only = args[args.index("--only") + 1].split(",")
-    if "--skip" in args:
-        skip = args[args.index("--skip") + 1].split(",")
-    download_all(only=only, skip=skip)
+    parser = argparse.ArgumentParser(description="下载项目数据集")
+    parser.add_argument("--only", help="仅下载指定的数据集，名称以逗号分隔")
+    parser.add_argument("--skip", help="跳过指定的数据集，名称以逗号分隔")
+    args = parser.parse_args()
+    only = args.only.split(",") if args.only is not None else None
+    skip = args.skip.split(",") if args.skip is not None else None
+    if download_all(only=only, skip=skip):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

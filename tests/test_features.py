@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -11,6 +13,7 @@ from smart_maintenance.data.features import (
     select_features,
     wear_index,
 )
+from smart_maintenance.data.loaders import load_ved_dynamic, ved_trip_samples
 
 
 def test_feature_shapes(trip_signals: pd.DataFrame) -> None:
@@ -60,3 +63,62 @@ def test_select_features_removes_constant_and_duplicate() -> None:
     assert list(x_tr_s.columns) == kept
     assert list(x_te_s.columns) == kept
     assert len(x_te_s) == 100
+
+
+def test_dropped_correlated_column_cannot_eliminate_an_independent_feature() -> None:
+    # 两列正交，中间列与两端的相关系数均为 1/sqrt(2)。标签只取决于第一列。
+    data = pd.DataFrame(
+        {"first": [-1, -1, 1, 1], "bridge": [-2, 0, 0, 2], "last": [-1, 1, -1, 1]}
+    )
+    train, test, kept = select_features(data, pd.Series([0, 0, 1, 1]), data.iloc[:1], 0.7)
+    assert kept == ["first", "last"]
+    pd.testing.assert_frame_equal(train, data[["first", "last"]])
+    assert test.iloc[0].tolist() == [-1, -1]
+
+
+@pytest.mark.parametrize("temperature", ["OAT[DegC]", "Outside Air Temperature[DegC]"])
+def test_ved_milliseconds_and_contiguous_events(tmp_path: Path, temperature: str) -> None:
+    # 一秒内升速、匀速、降速各一段。速度时间图面积为 1.2 (km/h)·s。
+    raw = pd.DataFrame(
+        {
+            "VehId": 9,
+            "Trip": 17,
+            "Timestamp(ms)": [0, 200, 400, 600, 800, 1000],
+            "Vehicle Speed[km/h]": [0, 1, 2, 2, 1, 0],
+            "Engine RPM[RPM]": 800,
+            "Absolute Load[%]": 25,
+            temperature: 3,
+        }
+    )
+    raw.iloc[::-1].to_csv(tmp_path / "VED_171101_week.csv", index=False)
+    trips = ved_trip_samples(load_ved_dynamic(tmp_path))
+    vehicle = build_driving_features(trips).loc[9]
+    assert vehicle["cold_start"] == 1
+    assert vehicle["distance_km"] == pytest.approx(1.2 / 3600)
+    assert vehicle["harsh_accel_count"] == 1
+    assert vehicle["harsh_brake_count"] == 1
+    assert vehicle["idle_ratio"] == pytest.approx(0.6)
+
+
+def test_ratios_weight_elapsed_time_without_crossing_trip_boundaries() -> None:
+    data = pd.DataFrame(
+        {
+            "VehId": 1,
+            "Trip": [1, 1, 2, 2, 2],
+            "t": [0, 60, 0, 1, 3540],
+            "speed_kmh": [130, 130, 0, 0, 0],
+            "rpm": 800,
+            "load": 10,
+            "ambient_temp": 10,
+        }
+    )
+    vehicle = build_driving_features(data).loc[1]
+    assert vehicle["speeding_ratio"] == pytest.approx(1 / 60)
+    assert vehicle["idle_ratio"] == pytest.approx(59 / 60)
+    assert vehicle["distance_km"] == pytest.approx(130 / 60)
+    assert vehicle["harsh_brake_count"] == 0
+    stationary = build_driving_features(data.iloc[2:]).loc[1]
+    assert pd.isna(stationary["harsh_accel_per_100km"])
+    assert pd.isna(stationary["harsh_brake_per_100km"])
+    with pytest.raises(ValueError, match="时间戳"):
+        build_driving_features(data.assign(t=0))

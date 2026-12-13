@@ -16,10 +16,10 @@ extract:          ## 解压 VED 动态数据分卷
 train:            ## 训练模型 (默认 vehicle_maintenance + module_weights)
 	$(PY) -m smart_maintenance.cli train
 
-evaluate:         ## 回测与成本矩阵评估
+evaluate:         ## 查看当前数据集和实验的分类报告
 	$(PY) -m smart_maintenance.cli evaluate
 
-recommend:        ## 生成个性化保养周期推荐
+recommend:        ## 生成离线规则演示表
 	$(PY) -m smart_maintenance.cli recommend
 
 test:             ## 运行单元测试

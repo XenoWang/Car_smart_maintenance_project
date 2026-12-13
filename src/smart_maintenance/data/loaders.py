@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 from collections.abc import Callable
 from pathlib import Path
 
@@ -26,6 +27,7 @@ VED_DTYPES = {
     "MAF[g/sec]": "float32",
     "Engine RPM[RPM]": "float32",
     "Absolute Load[%]": "float32",
+    "OAT[DegC]": "float32",
     "Outside Air Temperature[DegC]": "float32",
     "Fuel Rate[L/hr]": "float32",
     "Air Conditioning Power[kW]": "float32",
@@ -60,8 +62,21 @@ def _cached(name: str, loader: Callable[[], pd.DataFrame]) -> pd.DataFrame:
     return df
 
 
+def _check_header(path: str | Path, skiprows: int = 0) -> None:
+    """在 pandas 自动重命名重复列之前检查表头，防止标签副本进入特征。"""
+    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+        for _ in range(skiprows):
+            next(stream)
+        header = next((row for row in csv.reader(stream) if row), [])
+    if not header or any(not col.strip() for col in header):
+        raise ValueError("分类数据的表头或字段名为空")
+    if len({col.strip() for col in header}) != len(header):
+        raise ValueError("分类数据表头包含重复字段")
+
+
 def load_vehicle_maintenance(path: str | Path) -> pd.DataFrame:
     """Kaggle Vehicle Maintenance Data: 20 列, 目标 Need_Maintenance."""
+    _check_header(path)
     df = pd.read_csv(path)
     validate_columns(df, ["Need_Maintenance"])
     return df
@@ -74,6 +89,7 @@ def load_logistics(
     p = Path(path)
     if p.is_dir():
         p = p / file
+    _check_header(p)
     df = pd.read_csv(p, low_memory=False)
     validate_columns(df, ["Maintenance_Required"])
     return df
@@ -81,9 +97,9 @@ def load_logistics(
 
 def _find_header_row(path: Path) -> int:
     """UCI 分发的文件在头部内嵌 GPL 许可证文本, 定位真正表头所在行 (0-based)."""
-    with open(path, encoding="utf-8", errors="replace") as f:
+    with open(path, encoding="utf-8-sig", errors="replace") as f:
         for i, line in enumerate(f):
-            if line.startswith("class,"):
+            if line.startswith(("class,", '"class",')):
                 return i
     return 0
 
@@ -92,14 +108,19 @@ def load_scania_aps(
     train_path: str | Path, test_path: str | Path
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Scania APS: 171 维传感器 + class 标签 (缺失值以 'na' 表示)."""
-    train = pd.read_csv(
-        train_path, skiprows=_find_header_row(Path(train_path)), na_values=["na"]
-    )
-    test = pd.read_csv(
-        test_path, skiprows=_find_header_row(Path(test_path)), na_values=["na"]
-    )
-    validate_columns(train, ["class"])
-    validate_columns(test, ["class"])
+    def read_table(path: str | Path) -> pd.DataFrame:
+        skiprows = _find_header_row(Path(path))
+        _check_header(path, skiprows)
+        table = pd.read_csv(path, skiprows=skiprows, na_values=["na"])
+        validate_columns(table, ["class"])
+        if table.empty:
+            raise ValueError("APS 数据表没有样本")
+        return table
+
+    train = read_table(train_path)
+    test = read_table(test_path)
+    if set(train.columns) != set(test.columns):
+        raise ValueError("APS 训练和测试表字段不一致")
     return train, test
 
 
@@ -107,21 +128,54 @@ def load_cmapss(dir_path: str | Path, subset: str = "FD001") -> dict[str, pd.Dat
     """C-MAPSS 子集: 返回 train/test/rul, 列名标准化 (unit/cycle/settings/s1..s21)."""
     dir_path = Path(dir_path)
     cols = ["unit", "cycle", "setting1", "setting2", "setting3"] + [f"s{i}" for i in range(1, 22)]
-    train = pd.read_csv(dir_path / f"train_{subset}.txt", sep=r"\s+", header=None, names=cols)
-    test = pd.read_csv(dir_path / f"test_{subset}.txt", sep=r"\s+", header=None, names=cols)
-    rul = pd.read_csv(dir_path / f"RUL_{subset}.txt", sep=r"\s+", header=None, names=["rul"])
+    def read_matrix(prefix: str, columns: list[str]) -> pd.DataFrame:
+        frame = pd.read_csv(dir_path / f"{prefix}_{subset}.txt", sep=r"\s+", header=None)
+        if len(frame.columns) != len(columns) or frame.isna().any().any():
+            raise ValueError(f"C-MAPSS {prefix} 文件列数不符或存在缺失字段")
+        frame.columns = pd.Index(columns)
+        return frame
+
+    train = read_matrix("train", cols)
+    test = read_matrix("test", cols)
+    rul = read_matrix("RUL", ["rul"])
+    if len(rul) != test["unit"].nunique():
+        raise ValueError("C-MAPSS 剩余寿命行数与测试机组数不匹配")
     return {"train": train, "test": test, "rul": rul}
 
 
 def load_ved_dynamic(dynamic_dir: str | Path, weeks: int | None = None) -> pd.DataFrame:
     """拼接 VED 解压后的周级 CSV (weeks 限制读取周数, 便于快速验证)."""
     files = sorted(Path(dynamic_dir).glob("VED_*_week.csv"))
-    if weeks:
+    if weeks is not None:
+        if weeks < 1:
+            raise ValueError("读取周数必须为正整数")
         files = files[:weeks]
     if not files:
         raise FileNotFoundError(f"{dynamic_dir} 下未找到周级 CSV, 请先运行 scripts/extract_ved.py")
-    frames = [pd.read_csv(f, dtype=VED_DTYPES) for f in files]
+    frames = []
+    for path in files:
+        frame = pd.read_csv(path, dtype=VED_DTYPES)
+        if "OAT[DegC]" not in frame:
+            frame = frame.rename(columns={"Outside Air Temperature[DegC]": "OAT[DegC]"})
+        validate_columns(frame, ["VehId", "Trip", "Timestamp(ms)", *VED_SIGNALS])
+        frames.append(frame)
     return pd.concat(frames, ignore_index=True)
+
+
+VED_SIGNALS = {
+    "Vehicle Speed[km/h]": "speed_kmh",
+    "Engine RPM[RPM]": "rpm",
+    "Absolute Load[%]": "load",
+    "OAT[DegC]": "ambient_temp",
+}
+
+
+def ved_trip_samples(ved: pd.DataFrame) -> pd.DataFrame:
+    """统一 VED 周表字段和单位，时间保留到毫秒。"""
+    validate_columns(ved, ["VehId", "Trip", "Timestamp(ms)", *VED_SIGNALS])
+    trips = ved[["VehId", "Trip", *VED_SIGNALS]].rename(columns=VED_SIGNALS)
+    trips["t"] = ved["Timestamp(ms)"] / 1000.0
+    return trips
 
 
 def load_ved_static(data_dir: str | Path) -> pd.DataFrame:

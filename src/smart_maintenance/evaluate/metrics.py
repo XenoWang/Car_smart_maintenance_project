@@ -12,6 +12,29 @@ Labels: TypeAlias = np.ndarray | list[int] | pd.Series
 Scores: TypeAlias = np.ndarray | list[float] | pd.Series
 
 
+def _binary(values: Labels, size: int | None = None) -> np.ndarray:
+    labels = np.asarray(values)
+    if labels.ndim != 1 or not labels.size or (size is not None and labels.size != size):
+        raise ValueError("标签必须是非空、等长的一维序列")
+    if pd.isna(labels).any() or not np.isin(labels, [0, 1]).all():
+        raise ValueError("标签只能为 0 或 1")
+    return labels.astype(int, copy=False)
+
+
+def _probabilities(values: Scores, size: int | None = None) -> np.ndarray:
+    scores = np.asarray(values, dtype=float)
+    if scores.ndim != 1 or not scores.size or (size is not None and scores.size != size):
+        raise ValueError("概率或候选阈值必须是非空一维序列，预测长度需与标签一致")
+    if not np.isfinite(scores).all() or (scores < 0).any() or (scores > 1).any():
+        raise ValueError("概率或候选阈值必须在 [0, 1] 内")
+    return scores
+
+
+def _validate_costs(cost_fp: float, cost_fn: float) -> None:
+    if not all(np.isfinite(v) and v >= 0 for v in (cost_fp, cost_fn)):
+        raise ValueError("误报和漏报权重必须是非负有限数")
+
+
 def maintenance_cost(
     y_true: Labels,
     y_pred: Labels,
@@ -23,8 +46,9 @@ def maintenance_cost(
     Returns:
         (总成本, 误检数, 漏检数)
     """
-    y_true = np.asarray(y_true, dtype=int)
-    y_pred = np.asarray(y_pred, dtype=int)
+    y_true = _binary(y_true)
+    y_pred = _binary(y_pred, len(y_true))
+    _validate_costs(cost_fp, cost_fn)
     n_fp = int(((y_true == 0) & (y_pred == 1)).sum())
     n_fn = int(((y_true == 1) & (y_pred == 0)).sum())
     return float(n_fp * cost_fp + n_fn * cost_fn), n_fp, n_fn
@@ -36,12 +60,16 @@ def classification_summary(
     y_score: Scores | None = None,
 ) -> dict[str, float]:
     """二分类指标摘要 (精确率/召回率/F1/AUC)."""
+    y_true = _binary(y_true)
+    y_pred = _binary(y_pred, len(y_true))
     summary = {
         "precision": float(precision_score(y_true, y_pred, zero_division=0)),
         "recall": float(recall_score(y_true, y_pred, zero_division=0)),
         "f1": float(f1_score(y_true, y_pred, zero_division=0)),
     }
     if y_score is not None:
+        if np.asarray(y_score).shape != y_true.shape or np.unique(y_true).size < 2:
+            raise ValueError("AUC 要求一维等长评分且真值包含两个类别")
         summary["roc_auc"] = float(roc_auc_score(y_true, y_score))
     return summary
 
@@ -50,8 +78,10 @@ def expected_calibration_error(
     y_true: Labels, y_score: Scores, n_bins: int = 10
 ) -> float:
     """期望校准误差 (ECE): 预测概率与真实频率的加权平均偏差."""
-    y_true = np.asarray(y_true)
-    y_score = np.asarray(y_score)
+    y_true = _binary(y_true)
+    y_score = _probabilities(y_score, len(y_true))
+    if not isinstance(n_bins, (int, np.integer)) or n_bins < 1:
+        raise ValueError("分箱数必须为正整数")
     bins = np.linspace(0.0, 1.0, n_bins + 1)
     indices = np.digitize(y_score, bins[1:-1])
     ece, n = 0.0, len(y_true)
@@ -70,22 +100,27 @@ def find_cost_optimal_threshold(
     cost_fn: float = 500.0,
     thresholds: np.ndarray | None = None,
 ) -> tuple[float, float]:
-    """在标签与预测概率上搜索成本最优决策阈值.
+    """在训练集或折外预测上选择阈值，判正条件为概率大于等于阈值。
 
-    阈值应在**训练集**(或交叉验证的 OOF 预测)上选择, 测试集仅用于
-    最终评估, 避免数据泄漏. 漏检成本远高于误检时, 最优阈值会
-    自动偏向更低值 (更激进地召回故障).
+    未指定候选时覆盖 [0, 1] 内所有不同决策，并列时选最小阈值。
+    显式传入网格时仅比较该网格，并列时沿用传入顺序。
 
     Returns:
         (最优阈值, 该阈值下的总成本)
     """
-    y_true = np.asarray(y_true)
-    y_score = np.asarray(y_score)
-    if thresholds is None:
-        thresholds = np.linspace(0.01, 0.99, 99)
-    best_threshold, best_cost = 0.5, float("inf")
-    for t in thresholds:
-        cost, _, _ = maintenance_cost(y_true, (y_score >= t).astype(int), cost_fp, cost_fn)
-        if cost < best_cost:
-            best_threshold, best_cost = float(t), cost
-    return best_threshold, best_cost
+    labels = _binary(y_true)
+    scores = _probabilities(y_score, len(labels))
+    _validate_costs(cost_fp, cost_fn)
+    candidates = (
+        np.unique(np.r_[0.0, scores, 1.0])
+        if thresholds is None
+        else _probabilities(thresholds)
+    )
+    # 左侧插入点只计严格小于阈值的分数，相同分数一起判正。
+    negatives = np.sort(scores[labels == 0])
+    positives = np.sort(scores[labels == 1])
+    fp = len(negatives) - np.searchsorted(negatives, candidates, side="left")
+    fn = np.searchsorted(positives, candidates, side="left")
+    costs = fp * cost_fp + fn * cost_fn
+    best = int(np.argmin(costs))
+    return float(candidates[best]), float(costs[best])

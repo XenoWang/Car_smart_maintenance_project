@@ -1,16 +1,11 @@
-"""车型模块权重模型.
-
-随机森林预测"是否需要保养", SHAP 解释得到各特征对保养需求的贡献权重,
-再按业务模块 (发动机/制动/轮胎/电瓶...) 对特征分组聚合为 β 系数, 输入推荐策略.
-
-TODO: 特征 → 模块分组映射表 (结合车型手册与 SHAP 权重标定).
-"""
+"""独立随机森林实验。SHAP 输出特征贡献，尚未映射为推荐模块的系数。"""
 
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 import shap
+from sklearn.base import clone
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.utils.class_weight import compute_class_weight
 
@@ -45,7 +40,7 @@ class ModuleWeightModel(BaseModel):
         )
         self._explainer: shap.TreeExplainer | None = None
         self._importance: dict[str, float] = {}
-        self.threshold = 0.5  # 决策阈值, 流水线中按成本矩阵在 CV 上调优
+        self.threshold = 0.5  # 独立实验的决策阈值
 
     @property
     def n_estimators_trained(self) -> int:
@@ -54,7 +49,15 @@ class ModuleWeightModel(BaseModel):
 
     def fit(self, X: pd.DataFrame, y: pd.Series, **kwargs: object) -> ModuleWeightModel:
         """训练模型 (从零构建森林)."""
-        self.model.fit(X, y)
+        if set(np.unique(y)) != {0, 1}:
+            raise ValueError("模块权重实验必须同时包含 0 和 1 两类标签")
+        forest = clone(self.model).set_params(
+            n_estimators=self.n_estimators, class_weight=self.class_weight
+        )
+        self.model = forest.fit(X, y)
+        self._feature_names = X.columns.copy()
+        self._explainer = None
+        self._importance = {}
         return self
 
     def incremental_fit(
@@ -68,6 +71,16 @@ class ModuleWeightModel(BaseModel):
         """
         if not hasattr(self.model, "estimators_"):
             raise RuntimeError("模型尚未训练, 无法增强训练; 请先 fit")
+        if (
+            not self.model.warm_start
+            or not isinstance(n_estimators_add, (int, np.integer))
+            or n_estimators_add <= 0
+        ):
+            raise ValueError("追加训练需要启用 warm_start 并指定正增量")
+        if not X.columns.equals(self._training_columns()) or not np.array_equal(
+            np.unique(y), self.model.classes_
+        ):
+            raise ValueError("追加训练的特征顺序和类别集合必须与原模型一致")
         if self.model.class_weight == "balanced":
             # warm_start + 'balanced' 字符串会按新批次重估权重并告警,
             # 显式传入与类别分布一致的权重字典
@@ -75,6 +88,8 @@ class ModuleWeightModel(BaseModel):
             self.model.class_weight = dict(zip(self.model.classes_, weights, strict=True))
         self.model.n_estimators += n_estimators_add
         self.model.fit(X, y)
+        self._explainer = None
+        self._importance = {}
         return self
 
     def predict(self, X: pd.DataFrame) -> pd.Series:
@@ -82,6 +97,11 @@ class ModuleWeightModel(BaseModel):
 
     def predict_proba(self, X: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(self.model.predict_proba(X), index=X.index, columns=["neg", "pos"])
+
+    def _training_columns(self) -> pd.Index:
+        if hasattr(self, "_feature_names"):
+            return self._feature_names
+        return pd.Index(self.model.feature_names_in_)  # 兼容已有的具名特征模型
 
     def module_weights(self, X: pd.DataFrame | None = None, sample: int = 200) -> dict[str, float]:
         """SHAP 平均绝对贡献归一化为 [0,1] 特征权重.
@@ -94,17 +114,27 @@ class ModuleWeightModel(BaseModel):
             特征名 → 权重 (和为 1).
         """
         if X is None:
-            names = list(self.model.feature_names_in_)
+            names = list(self._training_columns())
             X = pd.DataFrame(np.zeros((1, len(names))), columns=names)
+        if not X.columns.equals(self._training_columns()):
+            raise ValueError("解释样本的特征及顺序必须与训练时一致")
         if self._explainer is None:
-            try:
-                background = shap.utils.sample(X, sample)
-            except AttributeError:  # 旧版 shap
-                background = X
+            # 占位样本不能同时作为唯一背景，否则所有差异必为零。
+            background = shap.utils.sample(X, sample) if len(X) > 1 else None
             self._explainer = shap.TreeExplainer(self.model, background)
         values = self._explainer.shap_values(X)
         if isinstance(values, list):  # 二分类返回 [负类, 正类], 取正类
             values = values[1]
+        elif values.ndim == 3 and values.shape[2] == 2:
+            values = values[:, :, 1]
+        if values.shape != X.shape or not np.isfinite(values).all():
+            raise ValueError("SHAP 贡献的形状或数值无效")
         importance = pd.Series(np.abs(values).mean(axis=0), index=X.columns)
-        self._importance = (importance / importance.sum()).to_dict()
+        total = float(importance.sum())
+        if not np.isfinite(total) or total <= 0:
+            raise ValueError("没有可归一化的特征贡献")
+        weights = {str(name): float(value / total) for name, value in importance.items()}
+        if len(weights) != len(importance):
+            raise ValueError("特征名称重复，无法唯一标识贡献权重")
+        self._importance = weights
         return self._importance

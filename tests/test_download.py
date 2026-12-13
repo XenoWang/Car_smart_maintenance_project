@@ -1,0 +1,110 @@
+"""下载、解压和退出状态。只传送内存或临时目录中的合成文件。"""
+
+import io
+import socket
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import py7zr
+import pytest
+from typer.testing import CliRunner
+
+from smart_maintenance.cli import app
+from smart_maintenance.data import download
+
+
+@pytest.fixture(autouse=True)
+def isolated_downloads(tmp_path: Path, monkeypatch) -> None:
+    def forbidden(*args, **kwargs):
+        pytest.fail("离线下载用例禁止真实网络和子进程")
+
+    monkeypatch.setenv("SM_DATA_DIR", str(tmp_path / "nested/data"))
+    monkeypatch.setattr(download, "PROXY", "")
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+
+
+def test_recover_corrupt_zip_and_keep_existing_bytes_on_short_read(tmp_path: Path, monkeypatch) -> None:
+    destination = tmp_path / "nested/data/scania-aps"
+    destination.mkdir(parents=True)
+    archive = destination / "aps_failure.zip"
+    archive.write_bytes(b"partial")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as payload:
+        payload.writestr("aps_failure_training_set.csv", "class,value\nneg,1\n")
+        payload.writestr("aps_failure_test_set.csv", "class,value\npos,7\n")
+
+    def response(data: bytes):
+        body = io.BytesIO(data)
+        body.headers = {"Content-Length": str(len(buffer.getvalue()))}
+        return body
+
+    opener = Mock()
+    opener.open.side_effect = [response(b"cut"), response(buffer.getvalue())]
+    monkeypatch.setattr(download.urllib.request, "build_opener", lambda *a: opener)
+    assert download.download_all(only=["scania-aps"]) == ["scania-aps"]
+    assert archive.read_bytes() == b"partial"
+    assert list(destination.iterdir()) == [archive]
+    assert download.download_all(only=["scania-aps"]) == []
+    assert (destination / "aps_failure_test_set.csv").read_bytes() == b"class,value\npos,7\n"
+    assert download.download_all(only=["scania-aps"]) == []
+    assert opener.open.call_count == 2
+
+
+def test_kagglehub_destination_and_missing_dataset_file(tmp_path: Path, monkeypatch) -> None:
+    api = SimpleNamespace(dataset_download_files=Mock(side_effect=OSError("offline")))
+    monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api))
+    name = "vehicle-maintenance-data"
+    dest = tmp_path / "nested/data" / name
+    expected = "vehicle_maintenance_data.csv"
+    members = iter(["other.csv", expected])
+
+    def local_hub(handle, *, output_dir):
+        directory = Path(output_dir)
+        directory.mkdir()
+        (directory / next(members)).write_bytes(b"Need_Maintenance\n1\n")
+        return output_dir
+
+    monkeypatch.setitem(sys.modules, "kagglehub", SimpleNamespace(dataset_download=local_hub))
+    assert download.download_all(only=[name]) == [name]
+    assert not dest.exists()
+    assert download.download_all(only=[name]) == []
+    assert (dest / expected).read_bytes() == b"Need_Maintenance\n1\n"
+    assert download.download_all(only=[name]) == []
+    assert api.dataset_download_files.call_count == 2
+
+
+def test_ved_repairs_partial_extraction_and_requires_both_parts(tmp_path: Path) -> None:
+    data = tmp_path / "nested/data/VED/Data"
+    data.mkdir(parents=True)
+    dynamic = data.parent / "DynamicData"
+    dynamic.mkdir()
+    first = dynamic / "VED_171101_week.csv"
+    first.write_bytes(b"bad")
+    for part, date in [(1, "171101"), (2, "171108")]:
+        with py7zr.SevenZipFile(data / f"VED_DynamicData_Part{part}.7z", "w") as archive:
+            archive.writestr(b"one" if part == 1 else b"two", f"VED_{date}_week.csv")
+        if part == 1:
+            with pytest.raises(FileNotFoundError, match="Part2"):
+                download.extract_ved()
+    download.extract_ved()
+    assert first.read_bytes() == b"one"
+    assert (dynamic / "VED_171108_week.csv").read_bytes() == b"two"
+
+
+@pytest.mark.parametrize(("failed", "extraction_error", "code"), [([], False, 0), (["x"], False, 1), ([], True, 1)])
+def test_data_cli_propagates_failures(monkeypatch, failed, extraction_error, code) -> None:
+    monkeypatch.setattr(download, "download_all", lambda: list(failed))
+    extract = Mock(side_effect=OSError("offline") if extraction_error else None)
+    monkeypatch.setattr(download, "extract_ved", extract)
+    result = CliRunner().invoke(app, ["data"])
+    assert result.exit_code == code
+    if extraction_error:
+        assert "VED 解压失败" in result.output
+    if code:
+        assert isinstance(result.exception, SystemExit)

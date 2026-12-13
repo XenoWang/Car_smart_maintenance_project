@@ -31,19 +31,36 @@ DEFAULT_WEAR_WEIGHTS = {
 }
 
 
-def _trip_features(g: pd.DataFrame, dt_s: float) -> pd.Series:
-    """单次行程的聚合特征."""
-    g = g.sort_values("t")
-    accel = g["speed_kmh"].diff().div(dt_s)
-    moving = g["rpm"] > 0
+def _event_count(mask: np.ndarray) -> int:
+    """只计每个连续超阈区间的起点。"""
+    return int(np.count_nonzero(np.diff(mask.astype(int), prepend=0) == 1))
+
+
+def _trip_features(g: pd.DataFrame, dt_s: float | None) -> pd.Series:
+    """相邻采样点间按平均速度积分，状态取区间起点，末点不外推。"""
+    g = g.sort_values("t", kind="stable")
+    speed = g["speed_kmh"].to_numpy(dtype=float)
+    rpm = g["rpm"].to_numpy(dtype=float)
+    elapsed = np.diff(g["t"].to_numpy(dtype=float))
+    if dt_s is not None:
+        elapsed.fill(dt_s)
+    if (elapsed <= 0).any():
+        raise ValueError("同一行程内的时间戳必须唯一")
+    accel = np.diff(speed) / elapsed
+    speeding = speed[:-1] > SPEEDING_THRESHOLD
+    idle = (speed[:-1] < IDLE_SPEED) & (rpm[:-1] > 0)
+    rpm_known = np.isfinite(rpm[:-1])
+    temp = g["ambient_temp"].iloc[0]
     return pd.Series(
         {
-            "distance_km": float((g["speed_kmh"] * dt_s / 3600).sum()),
-            "harsh_accel_count": int((accel > ACCEL_THRESHOLD).sum()),
-            "harsh_brake_count": int((accel < BRAKE_THRESHOLD).sum()),
-            "speeding_ratio": float((g["speed_kmh"] > SPEEDING_THRESHOLD).mean()),
-            "cold_start": int(g["ambient_temp"].iloc[0] < COLD_START_TEMP),
-            "idle_ratio": float(((g["speed_kmh"] < IDLE_SPEED) & moving).mean()),
+            "distance_km": float(np.dot(speed[:-1] + speed[1:], elapsed) / 7200),
+            "harsh_accel_count": _event_count(accel > ACCEL_THRESHOLD),
+            "harsh_brake_count": _event_count(accel < BRAKE_THRESHOLD),
+            "duration_s": elapsed.sum(),
+            "speeding_s": elapsed[speeding].sum(),
+            "rpm_observed_s": elapsed[rpm_known].sum(),
+            "idle_s": elapsed[idle & rpm_known].sum(),
+            "cold_start": float(temp < COLD_START_TEMP) if pd.notna(temp) else np.nan,
             "rpm_mean": float(g["rpm"].mean()),
             "rpm_std": float(g["rpm"].std()),
             "load_mean": float(g["load"].mean()),
@@ -51,41 +68,52 @@ def _trip_features(g: pd.DataFrame, dt_s: float) -> pd.Series:
     )
 
 
-def build_driving_features(trips: pd.DataFrame, dt_s: float = 1.0) -> pd.DataFrame:
+def build_driving_features(trips: pd.DataFrame, dt_s: float | None = None) -> pd.DataFrame:
     """行程级聚合 → 车辆级行为特征.
 
     Args:
-        trips: 列需含 REQUIRED_COLUMNS (t 为行程内相对秒数, dt_s 为采样间隔).
-        dt_s: 采样间隔 (秒), 用于加速度与里程计算.
+        trips: 列需含 REQUIRED_COLUMNS，t 为行程内相对秒数。
+        dt_s: 仅等间隔数据可显式指定固定秒数，默认使用真实时间差。
 
     Returns:
         车辆级特征, 索引为 VehId, 含急加速/急减速频率(每百公里)、超速比、
-        冷启动比、怠速比、转速统计等.
+        低温起步比、怠速比、转速统计等。无里程或无观测时相应比率为空。
     """
     missing = [c for c in REQUIRED_COLUMNS if c not in trips.columns]
     if missing:
         raise KeyError(f"trips 缺少列 {missing}")
+    if trips.empty or trips[["VehId", "Trip"]].isna().any().any():
+        raise ValueError("行程不能为空且必须提供车辆和行程标识")
+    if dt_s is not None and (not np.isfinite(dt_s) or dt_s <= 0):
+        raise ValueError("固定采样间隔必须是有限正数")
+    samples = trips[["t", "speed_kmh"]].to_numpy(dtype=float)
+    if not np.isfinite(samples).all() or (samples < 0).any():
+        raise ValueError("时间和车速必须是非负有限数")
 
-    # pandas-stubs 未收录 include_groups 参数, 用 cast 绕过静态检查
-    grouped: Any = trips.groupby(["VehId", "Trip"], sort=False)
+    grouped: Any = trips.groupby(["VehId", "Trip"], sort=False, observed=True)
     trip_feats = grouped.apply(_trip_features, dt_s=dt_s, include_groups=False)
-    n_trips = trip_feats.groupby("VehId", sort=False).size()
-    veh = trip_feats.groupby("VehId", sort=False).agg(
+    by_vehicle = trip_feats.groupby("VehId", sort=False, observed=True)
+    veh = by_vehicle.agg(
         {
             "distance_km": "sum",
             "harsh_accel_count": "sum",
             "harsh_brake_count": "sum",
-            "speeding_ratio": "mean",
+            "duration_s": "sum",
+            "speeding_s": "sum",
             "cold_start": "sum",
-            "idle_ratio": "mean",
+            "rpm_observed_s": "sum",
+            "idle_s": "sum",
             "rpm_mean": "mean",
             "rpm_std": "mean",
             "load_mean": "mean",
         }
     )
-    veh["harsh_accel_per_100km"] = veh["harsh_accel_count"] / (veh["distance_km"] / 100)
-    veh["harsh_brake_per_100km"] = veh["harsh_brake_count"] / (veh["distance_km"] / 100)
-    veh["cold_start_ratio"] = veh["cold_start"] / n_trips
+    veh["speeding_ratio"] = veh.pop("speeding_s") / veh.pop("duration_s").replace(0, np.nan)
+    veh["idle_ratio"] = veh.pop("idle_s") / veh.pop("rpm_observed_s").replace(0, np.nan)
+    distance = veh["distance_km"].replace(0, np.nan)
+    veh["harsh_accel_per_100km"] = veh["harsh_accel_count"] * 100 / distance
+    veh["harsh_brake_per_100km"] = veh["harsh_brake_count"] * 100 / distance
+    veh["cold_start_ratio"] = by_vehicle["cold_start"].mean()
     return veh
 
 
@@ -128,15 +156,16 @@ def selected_columns(
 ) -> list[str]:
     """只从本训练折推导保留列，供后续样本复用。"""
     kept = X_train.columns[X_train.var() > min_variance].tolist()
+    if not kept:
+        return []
     x_tr = X_train[kept]
 
-    # 仅看上三角 (含对角) 的相关系数, 避免重复比较
-    corr = x_tr.corr().abs()
-    upper = corr.where(np.triu(np.ones(corr.shape, dtype=bool), k=1))
-    dropped: set[str] = set()
-    for col in upper.columns:
-        for other in upper.index[upper[col] > corr_threshold]:
-            r_col = abs(x_tr[col].corr(y_train))
-            r_other = abs(x_tr[other].corr(y_train))
-            dropped.add(col if r_col <= r_other else other)
-    return [c for c in kept if c not in dropped]
+    # 强相关候选先选与标签相关性更高的列。并列时保持原顺序。
+    corr = x_tr.corr().abs().to_numpy()
+    relevance = x_tr.corrwith(y_train).abs().fillna(0.0)
+    dropped = np.zeros(len(kept), dtype=bool)
+    for index in np.argsort(-relevance.to_numpy(), kind="stable"):
+        if not dropped[index]:
+            dropped |= corr[index] > corr_threshold
+            dropped[index] = False
+    return [col for col, drop in zip(kept, dropped, strict=True) if not drop]

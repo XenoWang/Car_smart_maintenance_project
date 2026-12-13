@@ -32,19 +32,19 @@ def test_classification_summary() -> None:
     y_pred = [0, 1, 1, 1]
     s = classification_summary(y_true, y_pred, y_score=[0.1, 0.6, 0.7, 0.9])
     assert set(s) == {"precision", "recall", "f1", "roc_auc"}
-    assert 0 <= s["roc_auc"] <= 1
+    assert s == pytest.approx({"precision": 2 / 3, "recall": 1, "f1": 0.8, "roc_auc": 1})
 
 
 def test_calibration_perfect() -> None:
     y = np.array([0, 1, 0, 1])
     p = np.array([0.05, 0.95, 0.05, 0.95])
-    assert expected_calibration_error(y, p) < 0.1
+    assert expected_calibration_error(y, p) == pytest.approx(0.05)
 
 
 def test_calibration_miscalibrated() -> None:
     y = np.array([0, 0])
     p = np.array([0.9, 0.9])
-    assert expected_calibration_error(y, p) > 0.5
+    assert expected_calibration_error(y, p) == pytest.approx(0.9)
 
 
 def test_find_cost_optimal_threshold_separates_classes() -> None:
@@ -57,9 +57,44 @@ def test_find_cost_optimal_threshold_separates_classes() -> None:
 
 
 def test_find_cost_optimal_threshold_prefers_low_threshold() -> None:
-    """漏检成本 50 倍于误检 → 最优阈值偏向更低值 (更激进召回)."""
-    y = np.array([0] * 90 + [1] * 10)
-    p = np.concatenate([np.linspace(0, 0.2, 90), np.linspace(0.4, 0.9, 10)])
-    thr, cost = find_cost_optimal_threshold(y, p)
-    assert thr < 0.5
-    assert cost == 0
+    """低阈值产生两次误报，高阈值漏掉唯一正例。改变权重必须反转选择。"""
+    labels = [0, 0, 1]
+    scores = [0.6, 0.5, 0.4]
+    grid = np.array([0.4, 0.7])
+    assert find_cost_optimal_threshold(labels, scores, thresholds=grid) == (0.4, 20.0)
+    assert find_cost_optimal_threshold(labels, scores, 1, 1, grid) == (0.7, 1.0)
+
+
+def test_threshold_boundaries_and_grid_ties() -> None:
+    # 0.01 间隔的旧网格无法分开这两个样本。
+    assert find_cost_optimal_threshold([0, 1], [0.121, 0.122]) == (0.122, 0.0)
+    assert find_cost_optimal_threshold([1], [0.0]) == (0.0, 0.0)
+    assert find_cost_optimal_threshold([0], [0.999]) == (1.0, 0.0)
+    assert find_cost_optimal_threshold(
+        [0, 1], [0.1, 0.8], thresholds=np.array([0.8, 0.2])
+    ) == (0.8, 0.0)
+
+
+@pytest.mark.parametrize("invalid", [np.array([[0], [1]]), [1], [0, 0.5], [0, 2], [0, np.nan]])
+def test_cost_rejects_broadcast_or_lossy_cast(invalid) -> None:
+    with pytest.raises(ValueError):
+        maintenance_cost(invalid, [0, 1])
+    with pytest.raises(ValueError):
+        maintenance_cost([0, 1], invalid)
+
+
+@pytest.mark.parametrize("scores", [[0.4], [np.inf, 0.5], [-0.1, 0.8], [0.3, 1.2]])
+def test_invalid_probability_input(scores) -> None:
+    with pytest.raises(ValueError):
+        expected_calibration_error([0, 1], scores)
+    with pytest.raises(ValueError):
+        find_cost_optimal_threshold([0, 1], scores)
+
+
+def test_rejects_empty_grid_negative_cost_and_zero_bins() -> None:
+    with pytest.raises(ValueError):
+        find_cost_optimal_threshold([1], [0.1], thresholds=np.array([]))
+    with pytest.raises(ValueError):
+        maintenance_cost([1], [0], cost_fn=-1)
+    with pytest.raises(ValueError):
+        expected_calibration_error([1], [0.1], n_bins=0)

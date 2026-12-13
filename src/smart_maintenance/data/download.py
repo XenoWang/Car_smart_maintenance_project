@@ -7,16 +7,23 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
+import shutil
 import subprocess
 import urllib.request
 import zipfile
+import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-ROOT = Path(__file__).resolve().parents[3]  # 项目根目录
-DATA_DIR = ROOT / "data"
+from smart_maintenance.utils.io import atomic_output
+
+DATA_DIR = Path("data")
 PROXY = os.environ.get("PROXY", "http://127.0.0.1:7897")
 
 # Kaggle 数据集: 名称 -> handle
@@ -24,6 +31,15 @@ KAGGLE_DATASETS = {
     "nasa-cmapss": "fareselgohary003/nasa-cmapss-turbofan-engine-rul-dataset",
     "logistics-vehicle-maintenance": "datasetengineer/logistics-vehicle-maintenance-history-dataset",
     "vehicle-maintenance-data": "chavindudulaj/vehicle-maintenance-data",
+}
+
+# 至少要能加载对应的默认数据集，不能仅凭目录存在判断成功。
+KAGGLE_FILES = {
+    "nasa-cmapss": tuple(
+        f"{kind}_FD00{i}.txt" for i in range(1, 5) for kind in ("train", "test", "RUL")
+    ),
+    "logistics-vehicle-maintenance": ("logistics_dataset_with_maintenance_required.csv",),
+    "vehicle-maintenance-data": ("vehicle_maintenance_data.csv",),
 }
 
 # 直链数据集: 名称 -> (url, 保存文件名)
@@ -78,11 +94,40 @@ def _set_proxy_env() -> None:
     os.environ["no_proxy"] = "127.0.0.1,localhost"
 
 
+@contextmanager
+def _kaggle_proxy() -> Iterator[None]:
+    previous = {k: os.environ.get(k) for k in ("http_proxy", "https_proxy", "no_proxy")}
+    try:
+        _set_proxy_env()
+        yield
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def _data_dir() -> Path:
+    return Path(os.environ.get("SM_DATA_DIR", DATA_DIR))
+
+
+def _valid_download(path: Path) -> bool:
+    if not path.is_file() or not path.stat().st_size:
+        return False
+    if path.suffix.lower() != ".zip":
+        return True
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return any(not f.is_dir() for f in archive.infolist()) and archive.testzip() is None
+    except (zipfile.BadZipFile, EOFError, zlib.error):
+        return False
+
+
 def download_file(url: str, dest: Path, timeout: int = 600) -> None:
-    """带代理与进度显示的直链下载, 目标已存在且非空则跳过."""
+    """完整接收并检查 ZIP 后才替换目标，失败时保留已有文件。"""
     dest = Path(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists() and dest.stat().st_size > 0:
+    if _valid_download(dest):
         print(f"  [skip] {dest.name} 已存在")
         return
     print(f"  [get] {url}")
@@ -91,45 +136,77 @@ def download_file(url: str, dest: Path, timeout: int = 600) -> None:
         handlers.append(urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}))
     opener = urllib.request.build_opener(*handlers)
     done = 0
-    with opener.open(url, timeout=timeout) as resp, open(dest, "wb") as f:
-        total = int(resp.headers.get("Content-Length") or 0)
-        step = total // 10 + 1
-        while True:
-            chunk = resp.read(1 << 20)
-            if not chunk:
-                break
-            f.write(chunk)
-            done += len(chunk)
-            if total and done % step < (1 << 20):
-                print(
-                    f"  {done / 2**20:.0f}/{total / 2**20:.0f} MB ({done * 100 // total}%)",
-                    flush=True,
-                )
+    with atomic_output(dest) as temporary:
+        with opener.open(url, timeout=timeout) as resp, temporary.open("wb") as f:
+            total = int(resp.headers.get("Content-Length") or 0)
+            step = total // 10 + 1
+            while chunk := resp.read(1 << 20):
+                f.write(chunk)
+                done += len(chunk)
+                if total and done % step < (1 << 20):
+                    print(
+                        f"  {done / 2**20:.0f}/{total / 2**20:.0f} MB ({done * 100 // total}%)",
+                        flush=True,
+                    )
+        if (total and done != total) or not _valid_download(temporary):
+            raise ValueError("下载长度不符或压缩包不完整")
     print(f"  [ok] {dest.name} {done / 2**20:.1f} MB")
 
 
 def unzip_file(zip_path: Path, dest_dir: Path) -> None:
     print(f"  [unzip] {zip_path.name} -> {dest_dir.name}/")
     with zipfile.ZipFile(zip_path) as zf:
-        zf.extractall(dest_dir)
+        for member in zf.infolist():
+            if member.is_dir():
+                continue
+            target = dest_dir / member.filename
+            if not target.resolve().is_relative_to(dest_dir.resolve()) or target == zip_path:
+                raise ValueError("压缩包内文件路径无效")
+            with zf.open(member) as src, atomic_output(target) as temporary, temporary.open("wb") as f:
+                shutil.copyfileobj(src, f)
+
+
+def _has_files(directory: Path, names: tuple[str, ...]) -> bool:
+    return bool(names) and all(
+        (directory / name).is_file() and (directory / name).stat().st_size > 0 for name in names
+    )
 
 
 def download_kaggle(handle: str, dest_dir: Path) -> None:
     """优先 kaggle API, 无凭证时回退 kagglehub 免凭证下载."""
     dest_dir = Path(dest_dir)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        import kaggle  # import 时自动 authenticate(), 无凭证抛 OSError
-
-        kaggle.api.dataset_download_files(handle, path=str(dest_dir), unzip=True)
-        print(f"  [ok] kaggle API 下载完成 -> {dest_dir.name}/")
+    required = KAGGLE_FILES.get(dest_dir.name, ())
+    if _has_files(dest_dir, required):
+        print(f"  [skip] {dest_dir.name} 已存在")
         return
-    except OSError as e:
-        print(f"  [warn] Kaggle API 不可用 ({type(e).__name__}), 回退 kagglehub 免凭证下载")
-    import kagglehub
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    with _kaggle_proxy(), TemporaryDirectory(dir=dest_dir.parent) as tmp:
+        source = Path(tmp) / "api"
+        source.mkdir()
+        provider = "kaggle API"
+        try:
+            import kaggle
 
-    kagglehub.dataset_download(handle, path=str(dest_dir))
-    print(f"  [ok] kagglehub 下载完成 -> {dest_dir.name}/")
+            kaggle.api.dataset_download_files(handle, path=str(source), unzip=True)
+        except (ImportError, OSError, SystemExit) as exc:
+            print(f"  [warn] Kaggle API 不可用 ({type(exc).__name__}), 回退 kagglehub")
+            import kagglehub
+
+            provider = "kagglehub"
+            if "output_dir" in inspect.signature(kagglehub.dataset_download).parameters:
+                source = Path(kagglehub.dataset_download(handle, output_dir=str(Path(tmp) / "hub")))
+            else:
+                # 早期版本只返回缓存路径，path 参数是数据集内文件名。
+                source = Path(kagglehub.dataset_download(handle))
+        if required and not _has_files(source, required):
+            raise FileNotFoundError("下载结果缺少数据集必需文件")
+        files = [path for path in source.rglob("*") if path.is_file()]
+        if not files:
+            raise FileNotFoundError("未取得数据文件")
+        for file in files:
+            with atomic_output(dest_dir / file.relative_to(source)) as temporary:
+                shutil.copyfile(file, temporary)
+    print(f"  [ok] {provider} 下载完成 -> {dest_dir.name}/")
 
 
 def clone_git(name: str, url: str, dest_dir: Path) -> None:
@@ -144,42 +221,70 @@ def clone_git(name: str, url: str, dest_dir: Path) -> None:
         env = {**os.environ, "SM_DOWNLOAD_PROXY": PROXY}
         cmd[1:1] = ["--config-env=http.proxy=SM_DOWNLOAD_PROXY"]
     print(f"  [git] {url}")
-    # Git 的错误输出可能包含代理地址；由调用方报告失败类型。
+    # Git 的错误输出可能包含代理地址，因此只由调用方报告失败类型。
     subprocess.run(cmd, check=True, env=env, stderr=subprocess.DEVNULL)
     print(f"  [ok] {name} 克隆完成 -> {dest_dir.name}/")
 
 
+def _matches_member(path: Path, size: int, crc: int | None) -> bool:
+    if not path.is_file() or path.stat().st_size != size or not size:
+        return False
+    if crc is None:
+        return True
+    checksum = 0
+    with path.open("rb") as stream:
+        while block := stream.read(1 << 20):
+            checksum = zlib.crc32(block, checksum)
+    return checksum == crc
+
+
 def extract_ved(data_dir: Path | None = None) -> None:
     """解压 VED 动态数据分卷 7z 到 data/VED/DynamicData/ (约 2.8GB)."""
-    data_dir = Path(data_dir) if data_dir else DATA_DIR / "VED" / "Data"
-    parts = sorted(data_dir.glob("VED_DynamicData_Part*.7z"))
-    if not parts:
-        print("  [skip] 未找到 VED 分卷文件, 跳过解压")
-        return
+    data_dir = Path(data_dir) if data_dir else _data_dir() / "VED" / "Data"
+    parts = [data_dir / f"VED_DynamicData_Part{i}.7z" for i in (1, 2)]
+    if not all(part.is_file() for part in parts):
+        raise FileNotFoundError("VED 动态数据需要 Part1 和 Part2 两个压缩包")
     out_dir = data_dir.parent / "DynamicData"
-    if out_dir.exists() and any(out_dir.iterdir()):
-        print(f"  [skip] VED 已解压: {out_dir}")
-        return
     import py7zr
 
     out_dir.mkdir(parents=True, exist_ok=True)
     for part in parts:
         print(f"  [un7z] {part.name}")
-        try:
-            with py7zr.SevenZipFile(part) as zf:
-                zf.extractall(out_dir)
-        except Exception as e:
-            print(f"  [warn] {part.name} 解压失败: {e}")
-            print("  [info] 若为分卷需合并, 请用 7-Zip 手动对 Part1 解压")
+        with py7zr.SevenZipFile(part) as archive:
+            weeks = [
+                item for item in archive.list()
+                if re.fullmatch(r"VED_\d+_week\.csv", item.filename)
+                and not item.is_directory and not getattr(item, "is_symlink", False)
+            ]
+            if not weeks:
+                raise ValueError(f"{part.name} 未包含周表")
+            missing = [
+                item for item in weeks
+                if not _matches_member(
+                    out_dir / item.filename, item.uncompressed, getattr(item, "crc32", None)
+                )
+            ]
+            if not missing:
+                continue
+            with TemporaryDirectory(dir=out_dir) as tmp:
+                archive.extract(path=tmp, targets=[item.filename for item in missing])
+                for item in missing:
+                    source = Path(tmp) / item.filename
+                    if not _matches_member(source, item.uncompressed, getattr(item, "crc32", None)):
+                        raise ValueError(f"{item.filename} 解压不完整")
+                    source.replace(out_dir / item.filename)
 
 
 def download_all(only: list[str] | None = None, skip: list[str] | None = None) -> list[str]:
     """下载全部可自动化数据集, 返回失败条目列表."""
-    _set_proxy_env()
     only_set = set(only or [])
     skip_set = set(skip or [])
-    DATA_DIR.mkdir(exist_ok=True)
-    print(f"数据目录: {DATA_DIR} | 代理: {_proxy_endpoint(PROXY)}")
+    unknown = (only_set | skip_set) - DIRECT_FILES.keys() - KAGGLE_DATASETS.keys() - GIT_DATASETS.keys()
+    if unknown:
+        raise ValueError(f"未知数据集: {sorted(unknown)}")
+    data_dir = _data_dir()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    print(f"数据目录: {data_dir} | 代理: {_proxy_endpoint(PROXY)}")
     failed: list[str] = []
 
     for name, (url, fname) in DIRECT_FILES.items():
@@ -187,9 +292,13 @@ def download_all(only: list[str] | None = None, skip: list[str] | None = None) -
             continue
         print(f"\n== {name} (直链) ==")
         try:
-            zip_path = DATA_DIR / name / fname
+            zip_path = data_dir / name / fname
             download_file(url, zip_path)
             unzip_file(zip_path, zip_path.parent)
+            if name == "scania-aps" and not _has_files(
+                zip_path.parent, ("aps_failure_training_set.csv", "aps_failure_test_set.csv")
+            ):
+                raise FileNotFoundError("压缩包未提供完整的 APS 训练和测试文件")
         except Exception as e:
             print(f"  [fail] {name}: {type(e).__name__}")
             failed.append(name)
@@ -199,7 +308,7 @@ def download_all(only: list[str] | None = None, skip: list[str] | None = None) -
             continue
         print(f"\n== {name} (kaggle: {handle}) ==")
         try:
-            download_kaggle(handle, DATA_DIR / name)
+            download_kaggle(handle, data_dir / name)
         except Exception as e:
             print(f"  [fail] {name}: {type(e).__name__}")
             failed.append(name)
@@ -209,7 +318,7 @@ def download_all(only: list[str] | None = None, skip: list[str] | None = None) -
             continue
         print(f"\n== {name} (git) ==")
         try:
-            clone_git(name, url, DATA_DIR / name)
+            clone_git(name, url, data_dir / name)
         except subprocess.CalledProcessError as e:
             print(f"  [fail] {name}: git 返回 {e.returncode}")
             failed.append(name)
@@ -226,4 +335,4 @@ def download_all(only: list[str] | None = None, skip: list[str] | None = None) -
 
 
 if __name__ == "__main__":
-    download_all()
+    raise SystemExit(int(bool(download_all())))

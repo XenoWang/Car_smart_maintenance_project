@@ -25,7 +25,7 @@ from smart_maintenance.recommend.policy import (
     PolicyConfig,
     build_recommendation_table,
 )
-from smart_maintenance.utils.io import load_json, save_artifact, save_json
+from smart_maintenance.utils.io import atomic_output, load_json, save_artifact, save_json
 from smart_maintenance.utils.logging import get_logger
 from smart_maintenance.utils.mlflow import log_metrics, log_params, start_run
 
@@ -33,6 +33,8 @@ log = get_logger(__name__)
 
 
 def _policy_from_cfg(cfg: DictConfig) -> PolicyConfig:
+    if len(cfg.policy.clamp) != 2:
+        raise ValueError("周期系数区间必须给出上下限")
     return PolicyConfig(
         clamp=(cfg.policy.clamp[0], cfg.policy.clamp[1]),
         population_mean_score=cfg.policy.population_mean_score,
@@ -40,6 +42,8 @@ def _policy_from_cfg(cfg: DictConfig) -> PolicyConfig:
 
 
 def _experiment_dir(cfg: DictConfig) -> Path:
+    if cfg.model.name != "module_weights":
+        raise ValueError("分类基线仅支持 module_weights 随机森林")
     root = Path(cfg.paths.classification_dir)
     for name in (cfg.data.name, cfg.experiment.name):
         if (
@@ -62,11 +66,9 @@ def _data_digest(frame: pd.DataFrame) -> str:
 
 
 def run(cfg: DictConfig) -> dict[str, Any]:
-    if cfg.model.name != "module_weights":
-        raise ValueError("分类基线仅支持 module_weights 随机森林")
+    root = _experiment_dir(cfg)
     if cfg.experiment.resume:
         raise ValueError("分类基线只允许从零训练。请使用 experiment.resume=false。")
-    root = _experiment_dir(cfg)
     aps = cfg.data.name == "scania_aps"
     if aps and (cfg.data.cost.fp, cfg.data.cost.fn) != (10, 500):
         raise ValueError("APS 官方成本固定为误报 10、漏报 500")
@@ -84,6 +86,8 @@ def run(cfg: DictConfig) -> dict[str, Any]:
         )
         split = "internal_stratified_holdout"
     else:
+        if train.equals(official_test):
+            raise ValueError("APS 训练与测试表内容完全相同，请检查文件划分")
         test = official_test
         split = "official_aps_test"
     dropped = [target, *cfg.data.drop_columns]
@@ -91,6 +95,8 @@ def run(cfg: DictConfig) -> dict[str, Any]:
     y_train = binarize_target(train[target])
     if set(y_train.unique()) != {0, 1}:
         raise ValueError("二分类训练集必须同时包含正类与负类")
+    if aps and y_train.value_counts().min() < cfg.evaluate.oof_folds:
+        raise ValueError("APS 每类训练样本数不能少于折数")
     estimator = Pipeline(
         [
             (
@@ -178,9 +184,8 @@ def run(cfg: DictConfig) -> dict[str, Any]:
         directory.mkdir(parents=True, exist_ok=False)
         save_artifact(model, directory / "model.joblib")
         save_json(manifest, directory / "manifest.json")
-        report = directory / "metrics.pending"
-        save_json(metrics, report)
-        report.replace(directory / "metrics.json")
+        # 最后原子发布指标，供 evaluate 识别完整报告。
+        save_json(metrics, directory / "metrics.json")
         log_params(
             {"run_id": run_id, "data": cfg.data.name, "split": split, "threshold": threshold}
         )
@@ -196,11 +201,22 @@ def evaluate(cfg: DictConfig) -> None:
         raise FileNotFoundError("该数据集与实验尚无新格式的分类报告")
     path = reports[-1]
     manifest = load_json(path.parent / "manifest.json")
+    expected = {
+        "run_id": path.parent.name,
+        "dataset": cfg.data.name,
+        "experiment": cfg.experiment.name,
+        "target": cfg.data.target,
+        "split": "official_aps_test" if cfg.data.name == "scania_aps" else "internal_stratified_holdout",
+    }
+    if any(manifest.get(key) != value for key, value in expected.items()) or (
+        manifest.get("config", {}).get("model", {}).get("name") != cfg.model.name
+    ):
+        raise ValueError("分类报告与运行目录、数据集或实验配置不匹配")
     log.info(
         "classification_report",
-        run_id=manifest["run_id"],
-        dataset=manifest["dataset"],
-        split=manifest["split"],
+        **expected,
+        model=cfg.model.name,
+        threshold=manifest["threshold"],
         metrics=load_json(path),
     )
 
@@ -213,5 +229,6 @@ def recommend(cfg: DictConfig) -> None:
         DEFAULT_SCHEDULES, list(cfg.policy.demo_scores), _policy_from_cfg(cfg)
     )
     out = artifacts / "recommendations_demo.csv"
-    rec_table.to_csv(out, index=False)
+    with atomic_output(out) as temporary:
+        rec_table.to_csv(temporary, index=False)
     log.info("recommendation_table_saved", path=str(out), rows=len(rec_table))

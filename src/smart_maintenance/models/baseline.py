@@ -24,6 +24,8 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
         self.corr_threshold = corr_threshold
 
     def _inputs(self, X: pd.DataFrame) -> pd.DataFrame:
+        if not X.columns.is_unique:
+            raise ValueError("分类输入包含重名字段")
         absent = self.input_columns_.difference(X.columns)
         if len(absent):
             raise ValueError(f"缺少分类输入字段: {list(absent)}")
@@ -52,7 +54,7 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
         ).set_output(transform="pandas")
         encoded = self.encoder_.fit_transform(self._inputs(X))
         # cross_val_predict 传入按训练折行顺序排列的数组，相关性计算按索引对齐。
-        labels = pd.Series(y, index=X.index)
+        labels = pd.Series(np.asarray(y), index=X.index)
         self.selected_columns_ = selected_columns(
             encoded, labels, self.corr_threshold, self.min_variance
         )
@@ -66,7 +68,7 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
 
 @dataclass
 class ClassificationBaseline:
-    """训练产物接受原始字段；列重排和额外字段不改变其决策。"""
+    """训练产物接受原始字段，列重排和额外字段不改变其决策。"""
 
     estimator: Pipeline
     threshold: float

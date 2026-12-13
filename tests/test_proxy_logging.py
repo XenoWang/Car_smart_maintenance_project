@@ -1,4 +1,4 @@
-"""用虚构凭证检查下载入口的代理日志；所有传输均离线。"""
+"""用虚构凭证离线检查下载入口的代理日志。"""
 
 import logging
 import socket
@@ -82,10 +82,14 @@ def test_direct_download_error(monkeypatch, capfd, caplog):
 
 
 @pytest.mark.parametrize("fallback_ok", [True, False], ids=["fallback-ok", "fallback-fails"])
-def test_kaggle_fallback(monkeypatch, capfd, caplog, fallback_ok):
+def test_kaggle_fallback(monkeypatch, capfd, caplog, fallback_ok, tmp_path):
     monkeypatch.setattr(download, "KAGGLE_DATASETS", {"kaggle-data": "offline/dataset"})
     api = SimpleNamespace(dataset_download_files=Mock(side_effect=OSError(ERROR_TEXT)))
-    fallback = Mock(side_effect=None if fallback_ok else RuntimeError(ERROR_TEXT))
+    # 旧版 kagglehub 返回缓存目录，成功时文件必须出现在配置的目标目录中。
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "example.csv").write_bytes(b"value\n3\n")
+    fallback = Mock(return_value=str(cache), side_effect=None if fallback_ok else RuntimeError(ERROR_TEXT))
     monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api))
     monkeypatch.setitem(sys.modules, "kagglehub", SimpleNamespace(dataset_download=fallback))
 
@@ -94,9 +98,12 @@ def test_kaggle_fallback(monkeypatch, capfd, caplog, fallback_ok):
     assert "Kaggle API 不可用 (OSError)" in output
     if fallback_ok:
         assert "[ok] kagglehub" in output
+        assert (tmp_path / "kaggle-data/example.csv").read_bytes() == b"value\n3\n"
     else:
         assert "[fail] kaggle-data: RuntimeError" in output
-    fallback.assert_called_once()
+        assert not (tmp_path / "kaggle-data").exists()
+    fallback.assert_called_once_with("offline/dataset")
+    assert download.os.environ == {}
 
 
 @pytest.mark.parametrize(

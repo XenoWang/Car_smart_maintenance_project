@@ -14,7 +14,7 @@ from sklearn.pipeline import Pipeline
 import smart_maintenance
 from smart_maintenance.config import load_config
 from smart_maintenance.models.baseline import BaselineFeatures, ClassificationBaseline
-from smart_maintenance.pipeline import run
+from smart_maintenance.pipeline import evaluate, run
 
 
 def test_local_checkout_binding(monkeypatch, tmp_path: Path) -> None:
@@ -37,10 +37,12 @@ def test_transform_uses_training_median_and_vocabulary() -> None:
     }
     with pytest.raises(ValueError, match="缺少分类输入字段"):
         features.transform(probe.drop(columns="v"))
+    with pytest.raises(ValueError, match="重名"):
+        features.transform(pd.concat([probe, probe[["v"]]], axis=1))
 
 
 def test_correlated_features_align_array_labels_to_fold_rows() -> None:
-    # 第一列与标签完全一致，第二列仅近似；行号模拟交叉验证切出的训练折。
+    # 第一列与标签完全一致，第二列仅近似。行号模拟交叉验证切出的训练折。
     frame = pd.DataFrame(
         {"exact": [0, 0, 1, 1], "noisy": [0, 0, 0.8, 1.2]}, index=[30, 20, 90, 40]
     )
@@ -88,7 +90,7 @@ def test_aps_folds_official_rows_and_cost(tmp_path: Path, monkeypatch) -> None:
         assert labels == tuple(i % 2 for i in rows)
     assert sorted(len(rows) for rows, _, _ in seen) == [40, 40, 40, 60]
     folds = [rows for rows, _, _ in seen if len(rows) == 40]
-    assert Counter(i for rows in folds for i in rows) == {i: 2 for i in range(60)}
+    assert Counter(i for rows in folds for i in rows) == dict.fromkeys(range(60), 2)
     (directory,) = (tmp_path / "classification/scania_aps/baseline").iterdir()
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     assert (manifest["train_rows"], manifest["test_rows"], manifest["split"]) == (
@@ -122,3 +124,49 @@ def test_non_aps_only_counts_and_preserves_old_artifacts(tmp_path: Path) -> None
     cfg.experiment.resume = True
     with pytest.raises(ValueError, match="从零训练"):
         run(cfg)
+
+
+def test_aps_rejects_duplicate_table_and_underpopulated_folds(tmp_path: Path) -> None:
+    cfg = load_config(["data=scania_aps"])
+    cfg.data.train_path = str(tmp_path / "first.csv")
+    cfg.data.test_path = str(tmp_path / "copy.csv")
+    cfg.paths.artifacts_dir = str(tmp_path / "outputs")
+    table = pd.DataFrame({"class": ["neg", "pos"] * 4, "sensor": range(8)})
+    table.to_csv(cfg.data.train_path, index=False)
+    table.to_csv(cfg.data.test_path, index=False)
+    with pytest.raises(ValueError, match="完全相同"):
+        run(cfg)
+    table.iloc[:4].to_csv(cfg.data.train_path, index=False)
+    with pytest.raises(ValueError, match="折数"):
+        run(cfg)
+    assert not (tmp_path / "outputs").exists()
+
+
+def test_report_identity_and_incomplete_run(tmp_path: Path, monkeypatch) -> None:
+    cfg = load_config(["data=logistics"])
+    cfg.paths.artifacts_dir = str(tmp_path)
+    root = tmp_path / "classification/logistics/baseline"
+    report = root / "run-1"
+    report.mkdir(parents=True)
+    (root / "run-2").mkdir()  # 模拟最新一次尚未发布指标。
+    (report / "metrics.json").write_text('{"n_false_positives": 2, "n_false_negatives": 3}')
+    identity = {
+        "dataset": "logistics", "run_id": "run-1", "target": "Maintenance_Required",
+        "experiment": "baseline", "split": "internal_stratified_holdout", "threshold": 0.5,
+        "config": {"model": {"name": "module_weights"}},
+    }
+    manifest = report / "manifest.json"
+    manifest.write_text(json.dumps(identity), encoding="utf-8")
+    messages = []
+    monkeypatch.setattr("smart_maintenance.pipeline.log.info", lambda _, **kw: messages.append(kw))
+    evaluate(cfg)
+    assert messages[0]["run_id"] == "run-1"
+    assert messages[0]["metrics"] == {"n_false_positives": 2, "n_false_negatives": 3}
+    for key in ("dataset", "run_id", "experiment", "target", "split"):
+        manifest.write_text(json.dumps({**identity, key: "elsewhere"}), encoding="utf-8")
+        with pytest.raises(ValueError, match="不匹配"):
+            evaluate(cfg)
+    assert len(messages) == 1
+    cfg.model.name = "survival"
+    with pytest.raises(ValueError, match="仅支持"):
+        evaluate(cfg)

@@ -1,7 +1,7 @@
 """生存分析模型: CoxPH 建模"距下次保养的时间".
 
-- ``risk_scores``: 风险分 (越高越需尽快保养), 可直接映射到推荐周期.
-- ``expected_time_to_service``: 期望剩余时间 = 生存曲线下面积.
+- ``risk_scores`` 为相对风险分，不直接给出保养建议。
+- ``expected_time_to_service`` 给出从观测起点到最后一次训练事件的限制平均时间。
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 from sksurv.linear_model import CoxPHSurvivalAnalysis
+from sksurv.util import Surv
 
 from smart_maintenance.models.registry import BaseModel
 
@@ -24,22 +25,26 @@ class SurvivalModel(BaseModel):
         self._time_grid: np.ndarray | None = None
 
     def fit(
-        self, X: pd.DataFrame, y: pd.Series | pd.DataFrame, **kwargs: object
+        self, X: pd.DataFrame, y: np.ndarray | pd.DataFrame, **kwargs: object
     ) -> SurvivalModel:
         """训练 CoxPH.
 
         Args:
             X: 特征矩阵.
-            y: 结构化数组 [(duration_days, event)] 或 DataFrame(duration, event);
+            y: 结构化数组或表，包含 duration（或 duration_days）和 event 两列。
                event=1 表示观察到保养发生, 0 表示删失.
         """
-        if isinstance(y, pd.DataFrame):
-            y_arr: np.ndarray = np.array(
-                [(d, e) for d, e in zip(y.iloc[:, 0], y.iloc[:, 1], strict=True)],
-                dtype=[("duration", float), ("event", bool)],
-            )
-        else:
-            y_arr = y.to_numpy()  # Series 已为结构化 dtype
+        fields = y.columns if isinstance(y, pd.DataFrame) else y.dtype.names or ()
+        duration_name = "duration" if "duration" in fields else "duration_days"
+        if "event" not in fields or duration_name not in fields:
+            raise ValueError("生存目标必须包含 event 和 duration 或 duration_days")
+        events = np.asarray(y["event"])
+        durations = np.asarray(y[duration_name], dtype=float)
+        if events.ndim != 1 or pd.isna(events).any() or not np.isin(events, [0, 1]).all():
+            raise ValueError("event 必须为布尔值或 0/1")
+        if durations.ndim != 1 or not np.isfinite(durations).all() or (durations < 0).any():
+            raise ValueError("观测时间必须是非负有限数")
+        y_arr = Surv.from_arrays(events.astype(bool), durations, name_time="duration")
         self.model.fit(X, y_arr)
         self._time_grid = np.unique(y_arr["duration"][y_arr["event"]])
         return self
@@ -49,13 +54,15 @@ class SurvivalModel(BaseModel):
         return pd.Series(self.model.predict(X), index=X.index)
 
     def expected_time_to_service(self, X: pd.DataFrame) -> pd.Series:
-        """期望剩余保养时间: 对生存函数在训练时间网格上积分."""
+        """积分区间为 [0, 最后一次训练事件时间]，不外推尾部或推断当前车龄。"""
         if self._time_grid is None or len(self._time_grid) == 0:
             raise RuntimeError("模型未训练或训练集无事件样本")
-        time_grid = self._time_grid  # 局部变量便于类型收窄
-        surv_funcs = self.model.predict_survival_function(X)
+        # 首个事件前生存概率为 1，此后按每个事件发生后的阶梯高度积分。
+        grid = self._time_grid
+        widths = np.diff(grid)
         values = [
-            float(np.trapezoid([fn(t) for t in time_grid], time_grid)) for fn in surv_funcs
+            float(grid[0] + np.dot(widths, [fn(t) for t in grid[:-1]]))
+            for fn in self.model.predict_survival_function(X)
         ]
         return pd.Series(values, index=X.index)
 

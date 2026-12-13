@@ -46,7 +46,7 @@ plt.title("各模块调节系数 (安全件不延长)")
 plt.show()
 
 # %%
-# 合成历史回测: 基准周期 vs 个性化策略
+# 合成历史回放，使用观察期开始前固定的每车评分。
 scores_by_veh = pd.Series({"v0": 0.2, "v1": 0.5, "v2": 0.8})
 rows = []
 for vid in scores_by_veh.index:
@@ -67,6 +67,7 @@ pd.Series(result.to_dict(), name="value").to_frame()
 
 # %%
 print(
-    "解读: n_services_base/policy = 计划内保养次数; "
-    "n_breakdowns_* = 漏检故障; cost_saving 为正表示个性化策略更省钱."
+    "n_services_* 和 n_breakdowns_* 分别统计各规则下已到期的历史保养和故障。"
+    "cost_saving 是基准罚分减演示罚分。同一次故障可能仅因周期延长就不再计分，"
+    "分差不能证明故障减少或实际费用下降。"
 )

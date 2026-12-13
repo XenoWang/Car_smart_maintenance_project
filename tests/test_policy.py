@@ -38,6 +38,28 @@ def test_safety_floor_never_extends() -> None:
     """安全件: 无论多温和, 系数上限恒为 1.0."""
     assert adjustment_factor(0.5, 1.0, 0.5, safety_floor=True) == pytest.approx(1.0)
     assert adjustment_factor(0.5, 0.1, 0.5, safety_floor=True) < 1.0
+    assert adjustment_factor(0.5, 0.5, 0.5, (0.7, 0.9), safety_floor=True) == 0.9
+
+
+@pytest.mark.parametrize("clamp", [(1.1, 1.3), (0.8, 0.7), (0, 1), (0.7, float("nan"))])
+def test_invalid_safety_interval(clamp) -> None:
+    with pytest.raises(ValueError):
+        adjustment_factor(0.5, 0.5, 0.5, clamp, safety_floor=True)
+
+
+@pytest.mark.parametrize("value", [-1, float("nan"), float("inf")])
+def test_invalid_service_state_cannot_generate_a_due_decision(value) -> None:
+    schedule = ModuleSchedule("demo", 1000, 10)
+    with pytest.raises(ValueError):
+        recommend(schedule, 0.5, POLICY, value, 1)
+    with pytest.raises(ValueError):
+        recommend(schedule, 0.5, POLICY, 1000, value)
+    with pytest.raises(ValueError):
+        recommend(ModuleSchedule("demo", value, 10), 0.5, POLICY, 0, 1)
+    with pytest.raises(ValueError):
+        adjustment_factor(value, 0.5, 0.5)
+    with pytest.raises(ValueError):
+        adjustment_factor(0.5, 0.5, value)
 
 
 def test_invalid_score_raises() -> None:

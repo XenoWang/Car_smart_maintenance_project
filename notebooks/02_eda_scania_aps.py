@@ -9,16 +9,16 @@ import matplotlib.pyplot as plt
 import numpy as np
 import seaborn as sns
 
+from smart_maintenance.config import load_config
 from smart_maintenance.data.loaders import load_scania_aps
+from smart_maintenance.data.preprocessing import binarize_target
 from smart_maintenance.evaluate.metrics import maintenance_cost
 
 sns.set_theme(style="whitegrid", palette="muted")
 
 # %%
-train, test = load_scania_aps(
-    "data/scania-aps/aps_failure_training_set.csv",
-    "data/scania-aps/aps_failure_test_set.csv",
-)
+cfg = load_config(["data=scania_aps"])
+train, test = load_scania_aps(cfg.data.train_path, cfg.data.test_path)
 print(f"train: {train.shape}  test: {test.shape}")
 
 # %%
@@ -36,7 +36,7 @@ plt.show()
 
 # %%
 # 朴素基准: 全部预测为负类的成本 (Scania APS 口径)
-y = (train["class"] == "pos").astype(int)
+y = binarize_target(train["class"])
 cost, n_fp, n_fn = maintenance_cost(y, np.zeros(len(y), dtype=int))
 print(f"全负类基准 → 总成本 {cost:.0f} (漏检 {n_fn} 台故障车, 不必要检查 {n_fp} 次)")
 

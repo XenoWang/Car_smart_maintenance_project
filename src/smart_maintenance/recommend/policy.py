@@ -1,13 +1,13 @@
-"""动态保养周期推荐策略.
+"""离线保养周期规则演示，不用于实际保养决策。
 
-核心公式 (双端调节, 同时解决过度保养与保养不足):
+演示公式:
 
     T_i = T_base,i × clamp(1 + β_i × (s − s̄), 0.7, 1.3)
 
 - ``s``  用户驾驶行为评分 (0-1, 越高驾驶越温和、对车辆损耗越小)
 - ``s̄``  全体用户平均评分: 驾驶优于平均 → 周期延长, 劣于平均 → 周期缩短
-- ``β_i`` 模块 i 对驾驶行为的敏感度 (由随机森林模块权重标定)
-- 安全件 (制动液/正时皮带等) 不允许放宽: 系数上限强制为 1.0
+- ``β_i`` 模块 i 的手工示例参数
+- 安全件不允许放宽，系数上限取配置上限与 1.0 的较小值
 
 触发条件: 里程与时间**双条件, 先到为准**.
 """
@@ -15,8 +15,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
+from numbers import Real
 
 import pandas as pd
+
+
+def _finite(value: float) -> bool:
+    return isinstance(value, Real) and not isinstance(value, bool) and isfinite(value)
 
 
 @dataclass(frozen=True)
@@ -52,7 +58,7 @@ class Recommendation:
     due_reason: str  # "km" | "months" | ""
 
 
-# 示例基准周期 (取自常见 OEM 手册口径, 生产环境以目标车型手册为准)
+# 仅供公式演示，未按特定车型手册校验。
 DEFAULT_SCHEDULES: tuple[ModuleSchedule, ...] = (
     ModuleSchedule("engine_oil", 10000, 12, beta=0.6),
     ModuleSchedule("oil_filter", 10000, 12, beta=0.4),
@@ -84,12 +90,18 @@ def adjustment_factor(
     Returns:
         调节系数, 乘在基准周期上.
     """
-    if not 0.0 <= score <= 1.0:
+    if not _finite(score) or not 0.0 <= score <= 1.0:
         raise ValueError(f"score 必须在 [0,1] 内, 收到 {score}")
-    if beta < 0:
-        raise ValueError(f"beta 不能为负, 收到 {beta}")
+    if not _finite(population_mean) or not 0.0 <= population_mean <= 1.0:
+        raise ValueError("平均评分必须在 [0,1] 内")
+    if not _finite(beta) or beta < 0:
+        raise ValueError("beta 必须是非负有限数")
+    if len(clamp) != 2 or not all(_finite(v) and v > 0 for v in clamp):
+        raise ValueError("周期系数区间必须包含两个有限正数")
+    upper = min(1.0, clamp[1]) if safety_floor else clamp[1]
+    if clamp[0] > upper:
+        raise ValueError("周期系数下限超过允许的上限")
     factor = 1.0 + beta * (score - population_mean)
-    upper = 1.0 if safety_floor else clamp[1]
     return min(max(factor, clamp[0]), upper)
 
 
@@ -112,6 +124,12 @@ def recommend(
     Returns:
         推荐结果, ``due=True`` 表示到达保养点, ``due_reason`` 说明触发条件.
     """
+    if not all(_finite(v) and v >= 0 for v in (km_since_service, months_since_service)):
+        raise ValueError("距上次保养的里程和月数必须是非负有限数")
+    if not all(
+        _finite(v) and v > 0 for v in (schedule.base_interval_km, schedule.base_interval_months)
+    ):
+        raise ValueError("基准里程和月数必须是有限正数")
     factor = adjustment_factor(
         beta=schedule.beta,
         score=score,

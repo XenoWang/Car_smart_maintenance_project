@@ -68,7 +68,17 @@ smart-maintenance = "smart_maintenance.cli:app"
 packages = ["src/smart_maintenance"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"configs" = "smart_maintenance/configs"
+# 仅发布这组公开配置，避免整目录强制打包时携带本地文件。
+"configs/config.yaml" = "smart_maintenance/configs/config.yaml"
+"configs/data/cmapss.yaml" = "smart_maintenance/configs/data/cmapss.yaml"
+"configs/data/logistics.yaml" = "smart_maintenance/configs/data/logistics.yaml"
+"configs/data/scania_aps.yaml" = "smart_maintenance/configs/data/scania_aps.yaml"
+"configs/data/ved.yaml" = "smart_maintenance/configs/data/ved.yaml"
+"configs/data/vehicle_maintenance.yaml" = "smart_maintenance/configs/data/vehicle_maintenance.yaml"
+"configs/model/driving_score.yaml" = "smart_maintenance/configs/model/driving_score.yaml"
+"configs/model/module_weights.yaml" = "smart_maintenance/configs/model/module_weights.yaml"
+"configs/model/survival.yaml" = "smart_maintenance/configs/model/survival.yaml"
+"configs/policy/base.yaml" = "smart_maintenance/configs/policy/base.yaml"
 
 [tool.ruff]
 line-length = 100

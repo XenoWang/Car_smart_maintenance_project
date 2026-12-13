@@ -1,4 +1,4 @@
-"""历史回测: 对比"固定基准周期"与"个性化推荐策略"的业务表现.
+"""离线演示，同一批已发生的事件按两套周期规则分别计分。
 
 history 每行是一次保养/故障事件, 必需列:
     vehicle_id: 车辆 ID
@@ -7,15 +7,16 @@ history 每行是一次保养/故障事件, 必需列:
     odometer:   事件时里程
     is_breakdown: 0=计划内保养, 1=故障(计划外)
 
-计费口径 (Scania APS 成本矩阵):
-    未到推荐周期即保养 → 不必要检查 (成本 cost_fp);
-    已过推荐周期仍未保养且发生故障 → 漏检 (成本 cost_fn);
-    周期内发生的故障视为不可避免, 不计成本.
+历史规则沿用两个示例权重，未到期保养计 cost_fp，到期后发生故障计 cost_fn。
+每个模块首次出现时按零间隔处理。调整周期就可能改变同一故障是否计分。
+两套规则共用历史保养记录，无法据此推断避免了多少故障或节省了多少费用。
 """
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from math import isfinite
+from numbers import Real
 from typing import Any, cast
 
 import pandas as pd
@@ -27,12 +28,12 @@ MONTH_DAYS = 30.44
 
 @dataclass
 class BacktestResult:
-    """回测结果汇总 (cost_saving 为正表示个性化策略更省钱)."""
+    """保留历史字段名。cost_saving 表示基准罚分减演示罚分，单位为分。"""
 
     n_vehicles: int = 0
-    n_services_base: int = 0  # 基准策略保养次数
-    n_services_policy: int = 0  # 个性化策略保养次数
-    n_breakdowns_base: int = 0  # 漏检故障数
+    n_services_base: int = 0  # 该规则下已到期的历史保养次数
+    n_services_policy: int = 0
+    n_breakdowns_base: int = 0  # 该规则下已到期的历史故障次数
     n_breakdowns_policy: int = 0
     cost_base: float = 0.0
     cost_policy: float = 0.0
@@ -55,30 +56,57 @@ def run_backtest(
     cost_fp: float = 10.0,
     cost_fn: float = 500.0,
 ) -> BacktestResult:
-    """逐车按时间顺序模拟两种策略 (里程/时间双条件, 先到为准).
+    """逐车按时间顺序回放，使用观察期开始前已知的每车固定评分。
 
-    基准策略 = 固定基准周期 (调节系数恒为 1), 个性化策略 = 按驾驶评分调节.
+    本接口无法校验评分生成时间。不得将观察期末汇总分用于评估期初决策。
     """
     required = {"vehicle_id", "date", "module", "odometer", "is_breakdown"}
     missing = required - set(history.columns)
     if missing:
         raise KeyError(f"history 缺少列 {missing}")
 
-    result = BacktestResult(n_vehicles=int(history["vehicle_id"].nunique()))
+    if not all(isfinite(v) and v >= 0 for v in (cost_fp, cost_fn)):
+        raise ValueError("演示罚分必须是非负有限数")
+    if not scores.index.is_unique:
+        raise ValueError("每辆车只能提供一项期初评分")
+    if history[["vehicle_id", "module"]].isna().any().any():
+        raise ValueError("车辆和模块标识不能为空")
     schedule_by_module = {s.module: s for s in schedules}
+    if len(schedule_by_module) != len(schedules):
+        raise ValueError("保养模块不能重复")
+    result = BacktestResult(n_vehicles=int(history["vehicle_id"].nunique()))
+    events = history.loc[history["module"].isin(schedule_by_module)].copy()
+    if events.empty:
+        return result
+    events["date"] = pd.to_datetime(events["date"], errors="raise")
+    if events["date"].isna().any() or not events["is_breakdown"].isin([0, 1]).all():
+        raise ValueError("事件日期不能为空，故障标记必须是 0 或 1")
+    events["odometer"] = pd.to_numeric(events["odometer"], errors="raise")
+    if events["odometer"].isna().any() or not events["odometer"].map(
+        lambda km: isfinite(km) and km >= 0
+    ).all():
+        raise ValueError("里程表读数必须是非负有限数")
     base_policy = PolicyConfig(clamp=(1.0, 1.0), population_mean_score=policy.population_mean_score)
 
-    for _, vehicle in history.sort_values("date").groupby("vehicle_id", sort=False):
-        score = float(scores.get(vehicle["vehicle_id"].iloc[0], policy.population_mean_score))
+    ordered = events.sort_values("date", kind="stable")
+    for vehicle_id, vehicle in ordered.groupby("vehicle_id", sort=False, observed=True):
+        if vehicle_id not in scores.index:
+            raise ValueError("缺少参与回放车辆的期初评分")
+        raw_score = scores.at[vehicle_id]
+        if not isinstance(raw_score, Real) or isinstance(raw_score, bool):
+            raise ValueError("车辆期初评分必须是实数")
+        score = float(raw_score)
+        if not vehicle["odometer"].is_monotonic_increasing:
+            raise ValueError("同一车辆的里程表读数不能回退")
         last_service: dict[str, tuple[pd.Timestamp, float]] = {}
         for row in vehicle.itertuples(index=False):
             row = cast(Any, row)  # itertuples 行类型无法静态推断
-            schedule = schedule_by_module.get(row.module)
-            if schedule is None:
-                continue  # 未知模块不参与计费
+            schedule = schedule_by_module[row.module]
             last = last_service.get(row.module)
-            km_since = 0.0 if last is None else max(0.0, row.odometer - last[1])
-            months_since = 0.0 if last is None else (row.date - last[0]).days / MONTH_DAYS
+            km_since = 0.0 if last is None else row.odometer - last[1]
+            months_since = (
+                0.0 if last is None else (row.date - last[0]) / pd.Timedelta(days=MONTH_DAYS)
+            )
 
             rec_policy = recommend(schedule, score, policy, km_since, months_since)
             rec_base = recommend(schedule, score, base_policy, km_since, months_since)

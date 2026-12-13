@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
 from smart_maintenance.data.preprocessing import prepare_binary_dataset
+from smart_maintenance.models.driving_score import DrivingScoreModel
 from smart_maintenance.models.module_weights import ModuleWeightModel
+from smart_maintenance.models.survival import SurvivalModel
 
 
 def test_incremental_training_appends_trees(vehicle_df: pd.DataFrame) -> None:
@@ -54,3 +58,59 @@ def test_untrained_model_raises() -> None:
     model = ModuleWeightModel(n_estimators=10)
     with pytest.raises(AttributeError):
         _ = model.n_estimators_trained
+
+
+def test_feature_contributions_follow_the_refitted_forest() -> None:
+    # 每次都只有一列可以产生分裂，交换常量列后旧解释器必须失效。
+    labels = pd.Series([0, 1] * 32)
+    first = pd.DataFrame({"a": labels, "b": 0})
+    second = pd.DataFrame({"a": 0, "b": labels})
+    model = ModuleWeightModel(n_estimators=5, warm_start=False).fit(first, labels)
+    assert model.module_weights(first) == pytest.approx({"a": 1.0, "b": 0.0})
+    model.fit(second, labels)
+    assert model.module_weights(second) == pytest.approx({"a": 0.0, "b": 1.0})
+    with pytest.raises(ValueError, match="warm_start"):
+        model.incremental_fit(second, labels, 2)
+
+
+def test_ordinary_refit_does_not_keep_old_predictions() -> None:
+    labels = pd.Series([0, 1] * 32)
+    data = pd.DataFrame({"signal": labels, "other": 0})
+    model = ModuleWeightModel(n_estimators=5, class_weight=None).fit(data, labels)
+    assert model.predict(data).tolist() == labels.tolist()
+    with pytest.raises(ValueError, match="特征顺序"):
+        model.incremental_fit(data[["other", "signal"]], labels, 2)
+    with pytest.raises(ValueError, match="类别集合"):
+        model.incremental_fit(data, labels * 0, 2)
+    model.incremental_fit(data, labels, 2)
+    assert model.n_estimators_trained == 7
+    model.fit(data, 1 - labels)
+    assert model.n_estimators_trained == 5
+    assert model.predict(data).tolist() == (1 - labels).tolist()
+
+
+def test_constant_wear_target_is_unscorable() -> None:
+    with pytest.raises(ValueError, match="常量"):
+        DrivingScoreModel().fit(pd.DataFrame({"speeding_ratio": [0.1, 0.9]}), pd.Series([1, 1]))
+
+
+def test_survival_restricted_time_with_one_event() -> None:
+    data = pd.DataFrame({"x": [0.0, 1.0, 2.0]}, index=[7, 8, 9])
+    labels = pd.DataFrame({"event": [1, 0, 0], "duration": [4, 8, 12]}, index=data.index)
+    model = SurvivalModel().fit(data, labels)
+    # 唯一事件在第 4 天。此前生存率恒为 1，第 8 和 12 天是删失。
+    expected = pd.Series([4.0, 4.0, 4.0], index=data.index)
+    pd.testing.assert_series_equal(model.expected_time_to_service(data), expected)
+    with pytest.raises(ValueError, match="event"):
+        model.fit(data, labels.assign(event=[1, 2, 0]))
+
+
+def test_survival_named_array_uses_step_integral() -> None:
+    data = pd.DataFrame({"x": [0.0, 0.0, 0.0]})
+    labels = np.array(
+        [(2, 1), (5, 1), (8, 0)], dtype=[("duration_days", float), ("event", int)]
+    )
+    model = SurvivalModel().fit(data, labels)
+    # 三个相同风险个体，首次事件的累计风险为 1/3，直到第 5 天才再次变化。
+    expected = 2 + 3 * math.exp(-1 / 3)
+    assert model.expected_time_to_service(data).tolist() == pytest.approx([expected] * 3)

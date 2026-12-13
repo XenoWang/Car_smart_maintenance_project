@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from smart_maintenance.data.preprocessing import (
     binarize_target,
+    build_model_matrix,
+    clip_outliers_iqr,
     drop_high_missing,
     prepare_binary_dataset,
 )
@@ -16,13 +19,34 @@ def test_binarize_target_text(vehicle_df: pd.DataFrame) -> None:
     df = vehicle_df.copy()
     df["Need_Maintenance"] = np.where(df["Need_Maintenance"] == 1, "pos", "neg")
     y = binarize_target(df["Need_Maintenance"])
-    assert set(y.unique()) <= {0, 1}
+    pd.testing.assert_series_equal(y, vehicle_df["Need_Maintenance"])
+
+
+@pytest.mark.parametrize("values", [["neg", "unknown"], ["pos", None], [0, 1.1], [1, np.nan]])
+def test_invalid_labels_are_not_negative_examples(values) -> None:
+    with pytest.raises(ValueError):
+        binarize_target(pd.Series(values))
+
+
+def test_numeric_matrix_preserves_empty_columns_and_row_identity() -> None:
+    data = pd.DataFrame({"absent": [np.nan] * 3, "v": [2.0, np.nan, 5.0]}, index=[5, 1, 7])
+    matrix = build_model_matrix(data, ["absent", "v"], [])
+    expected = pd.DataFrame({"absent": [0.0] * 3, "v": [2.0, 3.5, 5.0]}, index=[5, 1, 7])
+    pd.testing.assert_frame_equal(matrix, expected)
 
 
 def test_drop_high_missing() -> None:
     df = pd.DataFrame({"a": [1, np.nan, np.nan], "b": [1, 2, 3]})
     out = drop_high_missing(df, threshold=0.5)
     assert "a" not in out.columns and "b" in out.columns
+
+
+def test_iqr_clip_uses_quartiles_and_does_not_modify_source() -> None:
+    # 四分位数为 1 和 3。取 1.5 倍四分位距，边界为 -2 和 6。
+    data = pd.DataFrame({"value": [-50.0, 1.0, 2.0, 3.0, 100.0]})
+    clipped = clip_outliers_iqr(data, k=1.5)
+    assert clipped["value"].tolist() == [-2.0, 1.0, 2.0, 3.0, 6.0]
+    assert data["value"].tolist() == [-50.0, 1.0, 2.0, 3.0, 100.0]
 
 
 def test_prepare_binary_dataset(vehicle_df: pd.DataFrame) -> None:
