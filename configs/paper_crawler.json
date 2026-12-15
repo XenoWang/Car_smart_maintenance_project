@@ -1,0 +1,81 @@
+{
+  "since": 2015,
+  "limit": 30,
+  "per_query": 15,
+  "reading_list": [
+    {
+      "key": "aps-boost",
+      "title": "Combining Boosted Trees with Metafeature Engineering for Predictive Maintenance",
+      "authors": ["Vítor Cerqueira", "Fábio Pinto", "Claudio Sá", "Carlos Soares"],
+      "year": 2016,
+      "venue": "Advances in Intelligent Data Analysis XV",
+      "doi": "10.1007/978-3-319-46349-0_35",
+      "pdf_url": "https://repositorio.inesctec.pt/server/api/core/bitstreams/04917481-f2f8-46d1-80fb-3da726fe01d0/content"
+    },
+    {
+      "key": "aps-imputation",
+      "title": "An Empirical Comparison of Missing Value Imputation Techniques on APS Failure Prediction",
+      "authors": ["Siam Rafsunjani", "Rifat Sultana Safa", "Abdullah Al Imran", "Md. Shamsur Rahim", "Dip Nandi"],
+      "year": 2019,
+      "venue": "International Journal of Information Technology and Computer Science",
+      "doi": "10.5815/ijitcs.2019.02.03",
+      "pdf_url": "https://www.mecs-press.org/ijitcs/ijitcs-v11-n2/IJITCS-V11-N2-3.pdf"
+    },
+    {
+      "key": "cost-threshold",
+      "title": "Thresholding for Making Classifiers Cost-sensitive",
+      "authors": ["Victor S. Sheng", "Charles X. Ling"],
+      "year": 2006,
+      "venue": "AAAI",
+      "pdf_url": "https://cdn.aaai.org/AAAI/2006/AAAI06-076.pdf"
+    },
+    {
+      "key": "selection-bias",
+      "title": "On Over-fitting in Model Selection and Subsequent Selection Bias in Performance Evaluation",
+      "authors": ["Gavin C. Cawley", "Nicola L. C. Talbot"],
+      "year": 2010,
+      "venue": "Journal of Machine Learning Research",
+      "pdf_url": "https://www.jmlr.org/papers/volume11/cawley10a/cawley10a.pdf"
+    },
+    {
+      "key": "truck-survival-variables",
+      "title": "Variable selection for heavy-duty vehicle battery failure prognostics using random survival forests",
+      "authors": ["Sergii Voronov", "Daniel Jung", "Erik Frisk"],
+      "year": 2016,
+      "venue": "European Conference of the Prognostics and Health Management Society",
+      "pdf_url": "https://liu.diva-portal.org/smash/get/diva2%3A1033379/FULLTEXT01.pdf"
+    }
+  ],
+  "topics": {
+    "aps": {
+      "label": "Scania APS 故障分类",
+      "query": "Scania APS failure prediction trucks",
+      "title_any": ["scania", "air pressure system", "aps failure", "ida 2016 industrial challenge"],
+      "match": [["air pressure system", "aps failure", "ida 2016 industrial challenge"], ["failure", "fault", "maintenance"]]
+    },
+    "missing": {
+      "label": "表格缺失值与缺失模式",
+      "query": "missing values supervised prediction tree models",
+      "title_any": ["missing", "imputation"],
+      "match": [["missing data", "missing value", "missingness", "imputation"], ["predict", "tree", "boosting", "classification", "tabular"]]
+    },
+    "cost": {
+      "label": "不平衡分类与成本阈值",
+      "query": "cost sensitive classification threshold imbalanced data",
+      "title_any": ["imbalanced", "imbalance", "cost sensitive", "threshold"],
+      "match": [["cost sensitive", "imbalanced", "class imbalance"], ["threshold", "decision", "probability", "calibration", "misclassification"]]
+    },
+    "fleet": {
+      "label": "重型车辆故障时序与剩余寿命",
+      "query": "Scania Component X predictive maintenance dataset",
+      "title_any": ["truck", "vehicle", "scania", "component x"],
+      "match": [["vehicle", "truck", "fleet", "automotive", "scania"], ["predictive maintenance", "remaining useful life", "failure prediction", "prognostic", "component x"]]
+    },
+    "service": {
+      "label": "车辆维修事件与生存分析",
+      "query": "survival predictive maintenance battery trucks",
+      "title_any": ["truck", "vehicle", "fleet", "automotive"],
+      "match": [["vehicle", "truck", "fleet", "automotive"], ["survival", "recurrent event", "time to failure", "repairable", "maintenance interval", "battery lifetime", "battery failure"]]
+    }
+  }
+}

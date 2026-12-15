@@ -1,0 +1,99 @@
+"""使用临时目录、合成元数据和替身传输，覆盖论文检索入口。"""
+
+import importlib
+import json
+from pathlib import Path
+from unittest.mock import Mock
+from urllib.parse import urlsplit
+
+import pytest
+
+
+@pytest.fixture
+def crawler(monkeypatch, tmp_path: Path):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    module = importlib.import_module("crawl_papers")
+    monkeypatch.setattr(module, "OUTPUT", tmp_path)
+    monkeypatch.setattr(module, "build_opener", lambda *args: None)
+    return module
+
+
+def metadata(*titles: str) -> bytes:
+    items = [
+        {"title": [title], "issued": {"date-parts": [[2021]]}, "DOI": f"10.1234/EXAMPLE{i}"}
+        for i, title in enumerate(titles)
+    ]
+    return json.dumps({"message": {"items": items}}).encode()
+
+
+def test_two_indexes_keep_one_source_record_and_both_links(crawler, monkeypatch) -> None:
+    feed = b"""<feed xmlns="http://www.w3.org/2005/Atom" xmlns:ax="http://arxiv.org/schemas/atom">
+      <entry><id>http://arxiv.org/abs/2101.00001v2</id><title>Scania APS failure preprint</title>
+      <published>2020-01-02T00:00:00Z</published><ax:doi>10.1234/example0</ax:doi></entry>
+    </feed>"""
+    calls = []
+
+    def fetch(self, url):
+        host = urlsplit(url).hostname
+        calls.append(host)
+        if host == "export.arxiv.org":
+            return feed
+        return metadata("Scania APS failure study", "Scania Component X failure prediction")
+
+    monkeypatch.setattr(crawler.Client, "get", fetch)
+    assert crawler.main(["--topics", "aps", "--sources", "arxiv", "crossref"]) == 0
+    assert calls == ["export.arxiv.org", "api.crossref.org"]
+    (run,) = crawler.OUTPUT.iterdir()
+    report = json.loads((run / "papers.json").read_bytes())
+    (paper,) = report["papers"]
+    assert report["unique_matches"] == 1
+    assert (paper["title"], paper["year"]) == ("Scania APS failure study", 2021)
+    assert set(paper["sources"]) == {"arxiv", "crossref"}
+    index = (run / "index.md").read_text(encoding="utf-8")
+    assert "https://arxiv.org/abs/2101.00001v2" in index
+    assert "https://doi.org/10.1234/example0" in index
+    assert not list(run.glob("*.pdf"))
+
+
+def test_partial_failure_keeps_results_without_exception_details(crawler, monkeypatch) -> None:
+    get = Mock(side_effect=[metadata("Scania APS failure"), OSError("fixture-private-data")])
+    monkeypatch.setattr(crawler.Client, "get", get)
+    assert crawler.main(["--topics", "aps"]) == 1
+    (run,) = crawler.OUTPUT.iterdir()
+    report = json.loads((run / "papers.json").read_bytes())
+    assert report["status"] == "partial"
+    assert report["papers"][0]["doi"] == "10.1234/example0"
+    assert report["errors"] == ["arxiv/aps OSError"]
+    assert "fixture-private-data" not in (run / "index.md").read_text(encoding="utf-8")
+
+
+def test_topic_diversity_and_limit(crawler) -> None:
+    records = [
+        {"title": "A", "year": 2020, "topics": {"aps": 5}},
+        {"title": "B", "year": 2020, "topics": {"aps": 6}},
+        {"title": "C", "year": 2020, "topics": {"fleet": 2}},
+    ]
+    assert [p["title"] for p in crawler.select(records, ["aps", "fleet"], 2)] == ["B", "C"]
+
+
+def test_incomplete_full_text_does_not_get_published(crawler, monkeypatch) -> None:
+    monkeypatch.setattr(crawler.Client, "get", Mock(return_value=b"%PDF-1.7\ntruncated"))
+    assert crawler.main(["--reading-list", "aps-boost", "--download"]) == 1
+    (run,) = crawler.OUTPUT.iterdir()
+    report = json.loads((run / "papers.json").read_bytes())
+    assert report["status"] == "partial"
+    assert "pdf" not in report["papers"][0]
+    assert not list(run.glob("*.pdf"))
+
+
+def test_no_matches_is_distinct_from_provider_failure(crawler, monkeypatch) -> None:
+    monkeypatch.setattr(crawler.Client, "get", Mock(return_value=metadata("Other topic")))
+    assert crawler.main(["--topics", "aps", "--sources", "crossref"]) == 2
+    (run,) = crawler.OUTPUT.iterdir()
+    assert json.loads((run / "papers.json").read_bytes())["status"] == "no_matches"
+
+
+@pytest.mark.parametrize("url", ["http://arxiv.org/sample", "https://example.invalid/paper"])
+def test_unapproved_destinations_are_rejected_before_io(crawler, url: str) -> None:
+    with pytest.raises(ValueError, match="Unexpected destination"):
+        crawler.Client().get(url)

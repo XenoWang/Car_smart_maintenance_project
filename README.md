@@ -35,7 +35,7 @@ APS 使用 `class` 作为目标，流程会拒绝仅改变行列顺序的整表�
 │   ├── recommend/            # 动态推荐策略 (纯函数, 单测覆盖)
 │   ├── evaluate/             # 成本矩阵 / 历史回测
 │   └── utils/                # 日志(structlog) / 产物IO / MLflow 封装
-├── scripts/                  # 数据下载与解压脚本
+├── scripts/                  # 数据下载、解压与论文检索
 ├── notebooks/                # EDA 与策略仿真 (VSCode % 格式)
 ├── tests/                    # 单元测试 (合成数据, 不依赖真实数据)
 ├── data/                     # 原始数据 (git 忽略, 见 data/README.md)
@@ -76,6 +76,24 @@ make test && make lint
 ```
 
 `smart-maintenance evaluate` 将最近一份同时有清单和指标的报告以 JSON 写入标准输出，日志级别不影响结果输出。旧报告缺少摘要时，`metrics_digest_verified` 为 `false`，提示信息写入标准错误。报告内容不合法时会报错，不会用更旧的结果替代。
+
+## 论文检索
+
+在项目根目录运行 [crawl_papers.py](scripts/crawl_papers.py)。脚本只依赖 Python 标准库，不加载车辆数据、训练模型或安装新包。默认查询 Crossref 和 arXiv，按主题筛选、合并重复记录，生成 `outputs/papers/<运行编号>/index.md` 和 `papers.json`。每次运行创建新目录。
+
+```powershell
+python -X utf8 scripts/crawl_papers.py
+python -X utf8 scripts/crawl_papers.py --topics aps missing cost --since 2016 --limit 15
+python -X utf8 scripts/crawl_papers.py --query "Scania Component X" --sources crossref
+python -X utf8 scripts/crawl_papers.py --arxiv-ids 2202.10580 1603.02754 2401.15199 2606.12486 1902.06931 --download
+python -X utf8 scripts/crawl_papers.py --reading-list --download
+```
+
+[检索配置](configs/paper_crawler.json)中的 `aps`、`missing`、`cost`、`fleet`、`service` 分别覆盖 APS 故障分类、缺失数据、误判代价、卡车时序和维修寿命。每次只查两库的前若干条，`--limit` 是合并后的最大输出数。每个主题的每组关键词至少匹配一个，标题限制用于排除偏题记录。自定义检索词直接发给所选公开接口，请勿输入私有信息。
+
+默认不下载全文。`--download` 只获取命中的 arXiv 论文或 `--reading-list` 中明确列出的开放原文，记录 SHA-256。仅有 DOI 的普通检索记录提供出版方链接。可用 `--reading-list aps-boost --download` 单独补收一篇。精选模式不按年份过滤。论文和运行记录由 Git 忽略，检索配置只供仓库脚本使用。
+
+需要代理时可对当前进程设置 `PROXY`。退出码 0 表示取得候选且本次请求全部完成，1 表示部分请求失败，2 表示没有候选、全部失败或参数不合法。请先查看索引中的失败记录。候选排序仅衡量关键词相关性，引用前请核对原文中的数据集、划分及指标。
 
 ## 🧪 MLflow 实验追踪
 
