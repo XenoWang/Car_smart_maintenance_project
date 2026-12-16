@@ -219,6 +219,14 @@ def _has_files(directory: Path, names: tuple[str, ...]) -> bool:
 def _has_kaggle_data(directory: Path, names: tuple[str, ...]) -> bool:
     if not _has_files(directory, names):
         return False
+    if names == KAGGLE_FILES["nasa-cmapss"]:
+        from smart_maintenance.data.loaders import load_cmapss
+
+        try:
+            for subset in ("FD001", "FD002", "FD003", "FD004"):
+                load_cmapss(directory, subset)
+        except (ValueError, OSError):
+            return False
     if names[0].endswith(".csv"):
         label = (
             "Need_Maintenance"

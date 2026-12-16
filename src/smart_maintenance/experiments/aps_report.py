@@ -123,7 +123,7 @@ def summarize(
                     sorted(set(base["features"]["selected"]) - set(trial["features"]["selected"]))
                 )
             paired["baseline_features_removed_by_fold"] = lost_columns
-            if not any(groups[name]["added_selected"]):
+            if not any(groups[name]["added_selected"]) and paired["status"] != "manual_review":
                 paired["status"] = "no_added_features"
             groups[name]["comparison"] = paired
     eligible = [name for name in VARIANTS[1:] if groups[name]["comparison"]["status"] == "eligible"]
@@ -133,6 +133,8 @@ def summarize(
         "groups": groups,
         "eligible": eligible,
         "recommended": eligible[0] if eligible else "A0",
+        "outer_folds": options.outer_folds,
+        "min_winning_folds": options.min_winning_folds,
         "confidence": options.confidence,
         "bootstrap_samples": options.bootstrap_samples,
         "high_missing_fraction": options.high_missing_fraction,
@@ -147,6 +149,8 @@ def write_report(directory: Path, summary: dict[str, Any]) -> None:
         "# APS 训练集嵌套交叉验证",
         "",
         f"建议保留或复评 **{summary['recommended']}**。未读取官方测试集，未切换默认模型。",
+        f"三组均完成 {summary['outer_folds']} 折，每组覆盖 {groups['A0']['rows']} 条训练样本。"
+        "已核验逐行预测、阈值和折指标。完整报告须与同目录的 `complete.json` 一同使用。",
         "",
         "| 组别 | FP | FN | 总分 | 每万条 | 精确率 | 召回率 | AP | ROC-AUC | 阈值标准差 |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -167,14 +171,34 @@ def write_report(directory: Path, summary: dict[str, Any]) -> None:
         lines.append(
             f"| {name} | {thresholds} | {group['mean_selected']:.1f} | {group['added_selected']} | "
             f"{group['mean_fit_seconds']:.2f} | {group['peak_traced_bytes'] / 2**20:.1f} | "
-            f"{group['mean_model_bytes'] / 2**20:.1f} |"
+            f"{group['mean_model_bytes'] / 2**20:.3f} |"
         )
     lines += [
         "",
         "拟合时间含每个外层折的内层拟合及外层重训。峰值为该组各折中最大的 Python 可跟踪分配量，"
         "进程累计驻留峰值另见各折记录，两者不可混用。",
         "",
-        f"下表为候选减 A0 的配对成本差，负数较好。按类别重采样 {summary['bootstrap_samples']} 次，"
+        "## 逐折成本",
+        "",
+        "每折成本按 10 × FP + 500 × FN 计算。差值为候选减 A0，负数表示改善，零分差不计胜。",
+        "",
+        "| 外层折 | A0 | A1 | A1 − A0 | A2 | A2 − A0 |",
+        "|---:|---:|---:|---:|---:|---:|",
+    ]
+    for index, base in enumerate(groups["A0"]["fold_costs"]):
+        first, second = (groups[name]["fold_costs"][index] for name in VARIANTS[1:])
+        lines.append(
+            f"| {index + 1} | {base} | {first} | {first - base:+d} | {second} | {second - base:+d} |"
+        )
+    lines += [
+        "",
+        "## 复评条件",
+        "",
+        f"候选须降低总成本、在至少 {summary['min_winning_folds']} 折改善、累计漏报不增加、"
+        "配对区间上界低于零，且至少一折保留新增特征。合格候选依次按总成本、漏报数和组名升序排列。"
+        "没有合格候选时保留 A0。",
+        "",
+        f"按类别重采样 {summary['bootstrap_samples']} 次，"
         f"给出 {summary['confidence']:.0%} 百分位区间，仅反映固定折外预测的抽样波动。",
         "",
         "| 组别 | 总分差 | 变化率 | FP 差 | FN 差 | 改善折数 | 配对区间 | 结论 |",
@@ -215,20 +239,22 @@ def write_report(directory: Path, summary: dict[str, Any]) -> None:
         )
     fig = Figure(figsize=(10, 4), layout="constrained")
     left, right = fig.subplots(1, 2)
-    for name, group in groups.items():
-        left.plot(
-            range(1, len(group["fold_costs"]) + 1), group["fold_costs"], marker="o", label=name
-        )
+    positions = np.arange(1, summary["outer_folds"] + 1)
+    for offset, name in enumerate(VARIANTS, start=-1):
+        left.bar(positions + offset * 0.26, groups[name]["fold_costs"], width=0.25, label=name)
     left.set(xlabel="Outer fold", ylabel="APS cost", title="Held-out cost by fold")
-    left.set_xticks(range(1, len(groups["A0"]["fold_costs"]) + 1))
-    left.legend()
+    left.set_xticks(positions)
+    left.legend(loc="upper center", ncols=3)
+    left.margins(y=0.22)
     positive = [10 * groups[name]["fp"] for name in VARIANTS]
     right.bar(VARIANTS, positive, label="10 x FP")
-    right.bar(
+    bars = right.bar(
         VARIANTS, [500 * groups[name]["fn"] for name in VARIANTS], bottom=positive, label="500 x FN"
     )
+    right.bar_label(bars, labels=[str(groups[name]["cost"]) for name in VARIANTS], padding=3)
+    right.margins(y=0.26)
     right.set(title="Total cost by error type", ylabel="APS cost")
-    right.legend()
+    right.legend(loc="upper center", ncols=2)
     with atomic_output(directory / "comparison.png") as path:
         fig.savefig(path, dpi=150)
     with atomic_output(directory / "report.md") as path:

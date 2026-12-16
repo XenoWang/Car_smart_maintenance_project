@@ -16,6 +16,8 @@ from smart_maintenance.utils.logging import get_logger
 log = get_logger(__name__)
 
 CACHE_DIR = Path("data/.cache")
+VEHICLE_TARGET = "Need_Maintenance"
+LOGISTICS_TARGET = "Maintenance_Required"
 
 # VED 动态数据列与轻量 dtype (节省内存)
 VED_DTYPES = {
@@ -90,22 +92,25 @@ def _read_csv(
     )
 
 
-def load_vehicle_maintenance(path: str | Path) -> pd.DataFrame:
+def load_vehicle_maintenance(path: str | Path, *, target: str = VEHICLE_TARGET) -> pd.DataFrame:
     """Kaggle Vehicle Maintenance Data: 20 列, 目标 Need_Maintenance."""
     df = _read_csv(path)
-    validate_columns(df, ["Need_Maintenance"])
+    validate_columns(df, [target])
     return df
 
 
 def load_logistics(
-    path: str | Path, file: str = "logistics_dataset_with_maintenance_required.csv"
+    path: str | Path,
+    file: str = "logistics_dataset_with_maintenance_required.csv",
+    *,
+    target: str = LOGISTICS_TARGET,
 ) -> pd.DataFrame:
     """Logistics Vehicle Maintenance History: 目标 Maintenance_Required."""
     p = Path(path)
     if p.is_dir():
         p = p / file
     df = _read_csv(p)
-    validate_columns(df, ["Maintenance_Required"])
+    validate_columns(df, [target])
     return df
 
 
@@ -220,9 +225,9 @@ def load_dataset(cfg: DictConfig) -> tuple[pd.DataFrame, pd.DataFrame | None]:
     official_test = None
     name = cfg.data.name
     if name == "vehicle_maintenance":
-        df = load_vehicle_maintenance(cfg.data.path)
+        df = load_vehicle_maintenance(cfg.data.path, target=cfg.data.get("target", VEHICLE_TARGET))
     elif name == "logistics":
-        df = load_logistics(cfg.data.path)
+        df = load_logistics(cfg.data.path, target=cfg.data.get("target", LOGISTICS_TARGET))
     elif name == "scania_aps":
         df, official_test = load_scania_aps(cfg.data.train_path, cfg.data.test_path)
     else:

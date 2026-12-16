@@ -55,6 +55,34 @@ def test_two_indexes_keep_one_source_record_and_both_links(crawler, monkeypatch)
     assert not list(run.glob("*.pdf"))
 
 
+def test_same_title_different_dois_survive_null_metadata(crawler, monkeypatch) -> None:
+    data = json.loads(metadata("Scania APS failure", "Scania APS failure"))
+    items = data["message"]["items"]
+    items[0]["author"] = None
+    items.append({"title": ["Scania APS failure"], "DOI": "10.1234/missing", "issued": None})
+    monkeypatch.setattr(crawler.Client, "get", Mock(return_value=json.dumps(data).encode()))
+    assert crawler.main(["--topics", "aps", "--sources", "crossref"]) == 0
+    (run,) = crawler.OUTPUT.iterdir()
+    papers = json.loads((run / "papers.json").read_bytes())["papers"]
+    assert {paper["doi"] for paper in papers} == {"10.1234/example0", "10.1234/example1"}
+
+
+def test_only_requested_preprint_versions_are_published(crawler, monkeypatch) -> None:
+    entries = "".join(
+        f"<entry><id>https://arxiv.org/abs/{identifier}</id><title>Scania APS failure</title>"
+        "<published>2021-01-01T00:00:00Z</published></entry>"
+        for identifier in ("2101.00001v1", "2101.00001v2", "2101.00002v3")
+    )
+    feed = f'<feed xmlns="http://www.w3.org/2005/Atom">{entries}</feed>'.encode()
+    monkeypatch.setattr(crawler.Client, "get", Mock(return_value=feed))
+    args = ["--arxiv-ids", "2101.00001v1", "2101.00001v2", "2101.00002v1"]
+    assert crawler.main(args) == 1
+    (run,) = crawler.OUTPUT.iterdir()
+    report = json.loads((run / "papers.json").read_bytes())
+    assert report["status"] == "partial" and "2101.00002v1" in report["errors"][0]
+    assert {p["arxiv_id"] for p in report["papers"]} == {"2101.00001v1", "2101.00001v2"}
+
+
 def test_partial_failure_keeps_results_without_exception_details(crawler, monkeypatch) -> None:
     get = Mock(side_effect=[metadata("Scania APS failure"), OSError("fixture-private-data")])
     monkeypatch.setattr(crawler.Client, "get", get)

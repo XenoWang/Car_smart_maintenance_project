@@ -79,6 +79,37 @@ def test_kagglehub_destination_and_missing_dataset_file(tmp_path: Path, monkeypa
     assert api.dataset_download_files.call_count == 2
 
 
+def test_cmapss_rejects_corrupt_cache_and_bad_replacement(tmp_path: Path, monkeypatch) -> None:
+    name = "nasa-cmapss"
+    cache = tmp_path / "nested/data" / name
+    cache.mkdir(parents=True)
+    row = " ".join(["1", "1", *(["0"] * 24)]) + "\n"
+
+    def write_data(directory: Path, rul: str) -> None:
+        for subset in ("FD001", "FD002", "FD003", "FD004"):
+            for part in ("train", "test"):
+                (directory / f"{part}_{subset}.txt").write_text(row, encoding="ascii")
+            (directory / f"RUL_{subset}.txt").write_text(
+                rul if subset == "FD004" else "12\n", encoding="ascii"
+            )
+
+    # 每个测试子集只有一台机组，最后一个文件先残缺，再提供两行寿命，最后提供正确值。
+    write_data(cache, "partial\n")
+    replacements = iter(["12\n13\n", "17\n"])
+
+    def fetch(handle, *, path, unzip):
+        write_data(Path(path), next(replacements))
+
+    api = SimpleNamespace(dataset_download_files=Mock(side_effect=fetch))
+    monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api))
+    assert download.download_all(only=[name]) == [name]
+    assert (cache / "RUL_FD004.txt").read_text(encoding="ascii") == "partial\n"
+    assert download.download_all(only=[name]) == []
+    assert (cache / "RUL_FD004.txt").read_text(encoding="ascii") == "17\n"
+    assert download.download_all(only=[name]) == []
+    assert api.dataset_download_files.call_count == 2
+
+
 def test_incomplete_aps_archive_cannot_mix_with_previous_files(tmp_path: Path, monkeypatch) -> None:
     directory = tmp_path / "nested/data/scania-aps"
     directory.mkdir(parents=True)

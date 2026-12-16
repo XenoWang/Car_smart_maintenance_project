@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import runpy
 import sys
 from collections import Counter
+from contextlib import ExitStack
 from pathlib import Path
 
 import joblib
@@ -165,7 +167,62 @@ def test_development_rejects_wrong_data_and_cost_before_fitting(cfg: DictConfig)
     assert not Path(cfg.ablation.output_dir).exists()
 
 
-def test_shared_nested_experiment_resume_and_official_freeze(cfg: DictConfig, monkeypatch) -> None:
+def test_preflight_rejects_invalid_workload_and_histogram_collision(cfg: DictConfig) -> None:
+    cfg.model.n_estimators = 0
+    with pytest.raises(ValueError, match="树数"):
+        experiment.preflight(cfg)
+    cfg.model.n_estimators = 5
+    frame = _samples(120).rename(columns={"stable": "ag_sum"})
+    frame.to_csv(cfg.data.train_path, index=False, na_rep="na")
+    with pytest.raises(ValueError, match="重名"):
+        experiment.preflight(cfg)
+    assert not Path(cfg.ablation.output_dir).exists()
+
+
+def _check_archived_folds_before_refit(run: Path, cfg: DictConfig) -> None:
+    # 模拟前一折中断和靠后的折记录内部矛盾。文件摘要同时更新，单验摘要会漏检。
+    later = run / "A2/fold-05"
+    marker = later / "complete.json"
+    original_marker = marker.read_bytes()
+    for field, reason in (
+        ("inner_cost", "内层折外概率"),
+        ("metrics", "外层折指标"),
+        ("inner_fold", "内层折外预测"),
+    ):
+        target = later / ("inner_oof.csv" if field == "inner_fold" else "fold.json")
+        original = target.read_bytes()
+        try:
+            if field == "inner_fold":
+                table = pd.read_csv(target, float_precision="round_trip")
+                table.loc[0, "inner_fold"] = 0  # 外层留出行不能在内层折外表中出现
+                table.to_csv(target, index=False)
+            else:
+                record = json.loads(original)
+                if field == "metrics":
+                    record["metrics"]["cost"] = -1
+                else:
+                    record["inner_cost"] = -1
+                target.write_text(json.dumps(record), encoding="utf-8")
+            seal = json.loads(original_marker)
+            seal["files"][target.name] = hashlib.sha256(target.read_bytes()).hexdigest()
+            marker.write_text(json.dumps(seal), encoding="utf-8")
+            with pytest.raises(ValueError, match=reason):
+                experiment.preflight(cfg, run)
+            if field == "inner_fold":
+                with ExitStack() as restore:
+                    for path in (run / "complete.json", run / "A0/fold-01/complete.json"):
+                        saved = path.rename(path.with_suffix(".pending"))
+                        restore.callback(saved.rename, path)
+                    with pytest.raises(ValueError, match=reason):
+                        experiment.compare(cfg, run)
+        finally:
+            target.write_bytes(original)
+            marker.write_bytes(original_marker)
+
+
+def test_shared_nested_experiment_resume_and_official_freeze(
+    cfg: DictConfig, monkeypatch, capsys
+) -> None:
     train_path = Path(cfg.data.train_path)
     test_path = Path(cfg.data.test_path)
     assert test_path.parent == train_path.parent
@@ -195,12 +252,28 @@ def test_shared_nested_experiment_resume_and_official_freeze(cfg: DictConfig, mo
 
     monkeypatch.setattr(BaselineFeatures, "fit", record_fit)
     monkeypatch.setattr(experiment, "load_aps_table", read_training_only)
+    entry(["preflight"])
+    initial = json.loads(capsys.readouterr().out)
+    # 3 组 × 5 折 × (内层 3 次 + 重训 1 次)，每次 5 棵树。
+    assert initial["total_fits"] == initial["remaining_fits"] == 60
+    assert initial["remaining_trees"] == 300
+    assert initial["train"] == {"rows": 120, "positive": 60, "negative": 60}
+    assert [fold["fold"] for fold in initial["folds"]] == [1, 2, 3, 4, 5]
+    for fold in initial["folds"]:
+        assert fold["train"] == {"rows": 96, "positive": 48, "negative": 48}
+        assert fold["validation"] == {"rows": 24, "positive": 12, "negative": 12}
+        assert fold["pending"] == ["A0", "A1", "A2"]
+    assert not fits and not Path(cfg.ablation.output_dir).exists()
     with pytest.raises(InterruptedError, match="synthetic interruption"):
         entry(["compare"])
     (run,) = Path(cfg.ablation.output_dir).iterdir()
     first = run / "A0/fold-01/model.joblib"
     assert first.is_file() and not (run / "complete.json").exists()
     prior = first.read_bytes()
+    partial = experiment.preflight(cfg, run)
+    assert partial["folds"][0]["completed"] == ["A0"]
+    assert partial["remaining_fits"] == 56 and partial["remaining_trees"] == 280
+    assert partial["report_verified"] is False and len(fits) == 4
     with pytest.raises(FileNotFoundError):
         experiment.reevaluate(cfg, run, "A0")
 
@@ -272,6 +345,20 @@ def test_shared_nested_experiment_resume_and_official_freeze(cfg: DictConfig, mo
     assert summary["eligible"] == ["A1"] and summary["recommended"] == "A1"
     assert (run / "comparison.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert "A1" in (run / "report.md").read_text(encoding="utf-8")
+    comparison_rows = [
+        line.split("|")[1:-1]
+        for line in (run / "report.md").read_text(encoding="utf-8").splitlines()
+        if line.startswith("|") and line.split("|")[1].strip().isdigit()
+    ]
+    # 12 个负例全被误报的成本是 120，A1 全对，A2 与 A0 打平。
+    assert [list(map(int, row)) for row in comparison_rows] == [
+        [fold, 120, 0, -120, 120, 0] for fold in range(1, 6)
+    ]
+    verified = experiment.preflight(cfg, run)
+    assert verified["report_verified"] and verified["completed_variant_folds"] == 15
+    assert verified["remaining_fits"] == verified["remaining_trees"] == 0
+    _check_archived_folds_before_refit(run, cfg)
+    assert len(fits) == 60
     assert experiment.compare(cfg, run) == run
     with pytest.raises(ValueError, match="晋级"):
         experiment.reevaluate(cfg, run, "A2")
@@ -295,6 +382,8 @@ def test_shared_nested_experiment_resume_and_official_freeze(cfg: DictConfig, mo
             (frozen,) = (run / "official").glob("*/frozen.json")
             assert set(json.loads(frozen.read_bytes())["models"]) == {"A0", "A1"}
             assert len(fits) == 68
+            with pytest.raises(RuntimeError, match="锁定"), experiment.exclusive_run(run):
+                pytest.fail("复评读取测试集时必须仍持有运行锁")
         return original_load(path)
 
     monkeypatch.setattr(experiment, "load_aps_table", read_after_freeze)
@@ -302,6 +391,16 @@ def test_shared_nested_experiment_resume_and_official_freeze(cfg: DictConfig, mo
     (official,) = (run / "official").iterdir()
     result = json.loads((official / "official.json").read_bytes())
     assert result["public_test_previously_explored"] is True
+    assert result["candidate"] == "A1" and result["aps_shared_records"] == 4
+    files = json.loads((official / "complete.json").read_bytes())["files"]
+    required = {"official.json", "frozen.json"} | {
+        f"{group}/{filename}"
+        for group in ["A0", "A1"]
+        for filename in ["model.joblib", "fit.json", "inner_oof.csv", "predictions.csv"]
+    }
+    assert files == {
+        name: hashlib.sha256((official / name).read_bytes()).hexdigest() for name in required
+    }
     assert result["results"]["A0"]["cost"] == 30
     assert result["results"]["A1"]["cost"] == 510
     saved = joblib.load(official / "A1/model.joblib")

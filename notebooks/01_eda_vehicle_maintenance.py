@@ -11,14 +11,14 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 
 from smart_maintenance.config import load_config
-from smart_maintenance.data.loaders import load_vehicle_maintenance
+from smart_maintenance.data.loaders import VEHICLE_TARGET, load_vehicle_maintenance
 from smart_maintenance.data.preprocessing import report_missing
 
 sns.set_theme(style="whitegrid", palette="muted")
 
 # %%
 cfg = load_config(["data=vehicle_maintenance"])
-df = load_vehicle_maintenance(cfg.data.path)
+df = load_vehicle_maintenance(cfg.data.path, target=cfg.data.target)
 print(f"shape: {df.shape}")
 df.head()
 
@@ -28,10 +28,10 @@ df.dtypes
 
 # %%
 # 目标分布 (是否平衡)
-ax = sns.countplot(data=df, x="Need_Maintenance")
+ax = sns.countplot(data=df, x=cfg.data.target)
 for c in ax.containers:
     ax.bar_label(c)
-plt.title("Need_Maintenance 分布")
+plt.title(f"{cfg.data.target} 分布")
 plt.show()
 
 # %%
@@ -40,11 +40,13 @@ report_missing(df).head(10)
 
 # %%
 # 数值特征分布 (按目标分组)
-predictors = df.drop(columns=[cfg.data.target, *cfg.data.drop_columns], errors="ignore")
+predictors = df.drop(
+    columns=[cfg.data.target, VEHICLE_TARGET, *cfg.data.drop_columns], errors="ignore"
+)
 num_cols = predictors.select_dtypes("number").columns
 fig, axes = plt.subplots(max(1, math.ceil(len(num_cols) / 4)), 4, figsize=(16, 10))
 for ax, col in zip(axes.flat, num_cols, strict=False):  # 子图数可能多于列数
-    sns.histplot(data=df, x=col, hue="Need_Maintenance", ax=ax, kde=True)
+    sns.histplot(data=df, x=col, hue=cfg.data.target, ax=ax, kde=True)
 plt.tight_layout()
 plt.show()
 
@@ -53,14 +55,15 @@ plt.show()
 cat_cols = predictors.select_dtypes(exclude="number").columns
 fig, axes = plt.subplots(max(1, math.ceil(len(cat_cols) / 4)), 4, figsize=(16, 8))
 for ax, col in zip(axes.flat, cat_cols, strict=False):  # 子图数可能多于列数
-    sns.countplot(data=df, x=col, hue="Need_Maintenance", ax=ax)
+    sns.countplot(data=df, x=col, hue=cfg.data.target, ax=ax)
     ax.tick_params(axis="x", rotation=45)
 plt.tight_layout()
 plt.show()
 
 # %%
 # 数值特征相关性
-plt.figure(figsize=(10, 8))
-sns.heatmap(df.select_dtypes("number").corr(), annot=True, fmt=".2f", cmap="RdBu_r", center=0)
-plt.title("数值特征相关性")
-plt.show()
+if len(num_cols):
+    plt.figure(figsize=(10, 8))
+    sns.heatmap(predictors[num_cols].corr(), annot=True, fmt=".2f", cmap="RdBu_r", center=0)
+    plt.title("数值特征相关性")
+    plt.show()

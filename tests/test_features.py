@@ -128,6 +128,28 @@ def test_ratios_weight_elapsed_time_without_crossing_trip_boundaries() -> None:
         build_driving_features(data, dt_s=1.0)
 
 
+def test_explicit_interval_checks_timestamps_without_rescaling_distance() -> None:
+    samples = pd.DataFrame(
+        {
+            "VehId": 1,
+            "Trip": 1,
+            "t": [0, 2, 4],
+            "speed_kmh": 36,
+            "rpm": 1000,
+            "load": 5,
+            "ambient_temp": 15,
+        }
+    )
+    # 36 km/h 是 10 m/s，四秒行程恰好 40 米。
+    result = build_driving_features(samples, dt_s=2).loc[1]
+    assert result["distance_km"] == pytest.approx(0.04)
+    assert result["speeding_ratio"] == 0 and result["idle_ratio"] == 0
+    with pytest.raises(ValueError, match="时间戳"):
+        build_driving_features(samples, dt_s=1)
+    with pytest.raises(ValueError, match="有限正数"):
+        build_driving_features(samples, dt_s=True)
+
+
 def test_text_time_is_sorted_numerically() -> None:
     trips = pd.DataFrame(
         {
@@ -152,6 +174,8 @@ def test_missing_engine_signals_do_not_erase_other_vehicles(trip_signals: pd.Dat
     assert result.loc[1, "distance_km"] > 0
     unavailable = ["idle_ratio", "rpm_mean", "rpm_std", "load_mean", "cold_start_ratio"]
     assert result.loc[1, unavailable].isna().all()
+    assert pd.isna(result.loc[1, "cold_start"])
+    assert result.loc[2, "cold_start"] == 1
     assert result.loc[2, "load_mean"] == 40
     assert result.loc[2, "cold_start_ratio"] == 0.5
     with pytest.raises(ValueError, match="无穷"):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
@@ -17,7 +18,7 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import StratifiedKFold, cross_val_predict, train_test_split
 from sklearn.pipeline import Pipeline
 
-from smart_maintenance.data.loaders import load_dataset
+from smart_maintenance.data.loaders import LOGISTICS_TARGET, VEHICLE_TARGET, load_dataset
 from smart_maintenance.data.preprocessing import binarize_target
 from smart_maintenance.evaluate.metrics import find_cost_optimal_threshold
 from smart_maintenance.models.baseline import BaselineFeatures, ClassificationBaseline
@@ -68,15 +69,23 @@ def _data_digest(frame: pd.DataFrame) -> str:
     return digest.hexdigest()
 
 
-def _same_aps_records(train: pd.DataFrame, test: pd.DataFrame) -> bool:
-    """仅拒绝全表重复。保留重复行的出现次数，不要求行、列顺序相同。"""
-    if len(train) != len(test):
-        return False
-    # 统一列顺序和数值类型，避免同一列在两份 CSV 中分别被推断为整数和浮点。
+def check_aps_holdout(train: pd.DataFrame, test: pd.DataFrame) -> int:
+    """按含标签的行摘要计重，拒绝整份测试表都能从训练记录中取出的划分。"""
+    if test.empty or set(train.columns) != set(test.columns):
+        raise ValueError("APS 测试表为空或与训练字段不一致")
+    # 对齐列和数值类型，分别归一化标签以兼容两表使用不同的二元表示。
     combined = pd.concat([train, test], ignore_index=True)
-    combined["class"] = binarize_target(combined["class"])
+    combined["class"] = np.concatenate(
+        [binarize_target(train["class"]).to_numpy(), binarize_target(test["class"]).to_numpy()]
+    )
     hashes = pd.util.hash_pandas_object(combined, index=False).to_numpy()
-    return np.array_equal(np.sort(hashes[: len(train)]), np.sort(hashes[len(train) :]))
+    shared = Counter(hashes[: len(train)]) & Counter(hashes[len(train) :])
+    overlap = sum(shared.values())
+    if overlap == len(test):
+        if len(train) == len(test):
+            raise ValueError("APS 训练与测试表内容完全相同，请检查文件划分")
+        raise ValueError("APS 测试表全部包含在训练记录中，请检查文件划分")
+    return overlap
 
 
 def _metrics_digest(metrics: dict[str, int]) -> str:
@@ -147,6 +156,7 @@ def run(cfg: DictConfig) -> dict[str, Any]:
 
     train, official_test = load_dataset(cfg)
     target = cfg.data.target
+    overlap = None
     if official_test is None:
         train, test = train_test_split(
             train,
@@ -158,11 +168,16 @@ def run(cfg: DictConfig) -> dict[str, Any]:
         if binarize_target(test[target]).nunique() != 2:
             raise ValueError("分层留出集缺少一个类别，请检查样本数和划分比例")
     else:
-        if _same_aps_records(train, official_test):
-            raise ValueError("APS 训练与测试表内容完全相同，请检查文件划分")
+        overlap = check_aps_holdout(train, official_test)
         test = official_test
         split = "official_aps_test"
     dropped = [target, *cfg.data.drop_columns]
+    # 使用重新命名的标签时，源数据里可能同时留有原标签。
+    original = {"vehicle_maintenance": VEHICLE_TARGET, "logistics": LOGISTICS_TARGET}.get(
+        cfg.data.name
+    )
+    if original and original in train and original not in dropped:
+        dropped.append(original)
     X_train = train.drop(columns=dropped, errors="ignore")
     y_train = binarize_target(train[target])
     if set(y_train.unique()) != {0, 1}:
@@ -207,6 +222,8 @@ def run(cfg: DictConfig) -> dict[str, Any]:
             "split": split,
             "train_rows": len(train),
             "test_rows": len(test),
+            "excluded_columns": dropped,
+            "aps_shared_records": overlap,
             "train_sha256": _data_digest(train),
             "test_sha256": _data_digest(test),
             "metrics_sha256": _metrics_digest(metrics),

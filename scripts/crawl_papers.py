@@ -105,19 +105,22 @@ class Client:
 
 def crossref(data: bytes) -> Iterator[Record]:
     for item in json.loads(data)["message"]["items"]:
-        title = clean((item.get("title") or [""])[0])
-        doi = item.get("DOI", "").lower()
-        dates = item.get("issued", {}).get("date-parts") or [[]]
-        if not title or not doi.startswith("10.") or not dates[0]:
+        if not isinstance(item, dict):
+            continue
+        title = clean((item.get("title") or [""])[0] or "")
+        doi = (item.get("DOI") or "").strip().lower()
+        dates = (item.get("issued") or {}).get("date-parts") or [[]]
+        if not title or not doi.startswith("10.") or not dates[0] or not dates[0][0]:
             continue
         yield {
             "title": title,
             "year": int(dates[0][0]),
             "authors": [
                 clean(a.get("name") or f"{a.get('given', '')} {a.get('family', '')}")
-                for a in item.get("author", [])
+                for a in item.get("author") or []
+                if isinstance(a, dict)
             ],
-            "venue": clean((item.get("container-title") or [""])[0]),
+            "venue": clean((item.get("container-title") or [""])[0] or ""),
             "doi": doi,
             "abstract": clean(item.get("abstract") or ""),
             "arxiv_id": "",
@@ -183,19 +186,25 @@ def relevance(paper: Record, topic: Record) -> int:
     return score
 
 
+def arxiv_base(identifier: str) -> str:
+    return re.sub(r"v\d+$", "", identifier)
+
+
+def same_work(existing: Record, item: Record, *, exact_version: bool) -> bool:
+    """仅在缺少可比较的稳定标识时使用题名。定向收集需保留指定的版本。"""
+    if exact_version:
+        return existing["arxiv_id"] == item["arxiv_id"]
+    if existing["doi"] and item["doi"]:
+        return existing["doi"] == item["doi"]
+    if existing["arxiv_id"] and item["arxiv_id"]:
+        return arxiv_base(existing["arxiv_id"]) == arxiv_base(item["arxiv_id"])
+    return normalized(existing["title"]) == normalized(item["title"])
+
+
 def merge(records: list[Record], item: Record, topic: str, source: str, score: int) -> None:
     """Prefer published metadata and preserve the preprint link when a work overlaps."""
-    key = normalized(item["title"])
     for record in records:
-        if not (
-            (item["doi"] and item["doi"] == record["doi"])
-            or normalized(record["title"]) == key
-            or (
-                item["arxiv_id"]
-                and re.sub(r"v\d+$", "", item["arxiv_id"])
-                == re.sub(r"v\d+$", "", record["arxiv_id"])
-            )
-        ):
+        if not same_work(record, item, exact_version=topic == "selected"):
             continue
         if source == "crossref" and "crossref" not in record["sources"]:
             for field in ("title", "year", "venue", "authors", "doi"):
@@ -369,20 +378,27 @@ def main(argv: list[str] | None = None) -> int:
                 found = list(parse(client.get(url)))
                 hits = 0
                 for item in found:
+                    if args.arxiv_ids and not (
+                        item["arxiv_id"] in args.arxiv_ids
+                        or arxiv_base(item["arxiv_id"]) in args.arxiv_ids
+                    ):
+                        continue
                     score = relevance(item, topic)
                     if score and args.since <= item["year"] <= now.year and item["title"]:
                         merge(records, item, name, source, score)
                         hits += 1
                 info.update(received=len(found), matched=hits)
                 if args.arxiv_ids:
-                    returned = {re.sub(r"v\d+$", "", p["arxiv_id"]) for p in records}
+                    returned = {p["arxiv_id"] for p in records}
+                    returned.update(arxiv_base(p["arxiv_id"]) for p in records)
                     for identifier in args.arxiv_ids:
-                        if re.sub(r"v\d+$", "", identifier) not in returned:
+                        if identifier not in returned:
                             report["errors"].append(f"未收录 {identifier}，请检查年份或编号")
                 print(f"{source}/{name}: {hits}/{len(found)}", flush=True)
             except (
                 OSError,
                 HTTPException,
+                AttributeError,
                 ValueError,
                 KeyError,
                 IndexError,

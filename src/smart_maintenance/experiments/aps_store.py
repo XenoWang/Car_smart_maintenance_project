@@ -18,6 +18,8 @@ import numpy as np
 import pandas as pd
 from omegaconf import DictConfig, OmegaConf
 
+from smart_maintenance.evaluate.metrics import find_cost_optimal_threshold
+from smart_maintenance.experiments.aps_report import scores
 from smart_maintenance.utils.io import atomic_output, load_json, save_json
 
 FOLD_FILES = ("model.joblib", "inner_oof.csv", "predictions.csv", "fold.json")
@@ -50,9 +52,9 @@ def new_directory(root: Path) -> Path:
 
 
 @contextmanager
-def exclusive_run(run: Path) -> Iterator[None]:
+def exclusive_run(run: Path, *, read_only: bool = False) -> Iterator[None]:
     """拒绝同时恢复同一目录。进程退出时操作系统释放文件锁。"""
-    with (run / ".lock").open("a+b") as handle:
+    with (run / ".lock").open("rb" if read_only else "a+b") as handle:
         try:
             if sys.platform == "win32":
                 import msvcrt
@@ -151,20 +153,50 @@ def read_fold(
     variant: str,
     fold: int,
     labels: pd.Series,
+    membership: pd.Series,
+    missing_fraction: pd.Series,
+    grid: np.ndarray,
+    high_missing: float,
+    *,
+    fresh: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """仅核对归档字节和表格，不反序列化历史森林。"""
-    verify(directory, key, FOLD_FILES)
+    """对照原始行号和内层折外概率核验记录，不反序列化历史森林。"""
+    if not fresh:
+        verify(directory, key, FOLD_FILES)
     info = load_json(directory / "fold.json")
     table = pd.read_csv(directory / "predictions.csv", float_precision="round_trip")
+    inner = pd.read_csv(directory / "inner_oof.csv", float_precision="round_trip")
+    train = membership > 0
+    held_out = labels[~train]
     if info["variant"] != variant or info["fold"] != fold:
         raise ValueError("折记录的组别或折号不匹配")
     if not (
-        np.array_equal(table["row_id"], labels.index)
-        and np.array_equal(table["label"], labels)
+        info["train_rows"] == int(train.sum())
+        and info["roundtrip"] is True
+        and info["model_bytes"] == (directory / "model.joblib").stat().st_size
+        and np.array_equal(inner["row_id"], labels[train].index)
+        and np.array_equal(inner["inner_fold"], membership[train])
+        and np.array_equal(inner["label"], labels[train])
+        and inner["probability"].between(0, 1).all()
+    ):
+        raise ValueError("内层折外预测与划分、标签或拟合记录不一致")
+    threshold, cost = find_cost_optimal_threshold(
+        inner["label"], inner["probability"], 10, 500, thresholds=grid
+    )
+    if (threshold, cost) != (info["threshold"], info["inner_cost"]):
+        raise ValueError("保存的阈值或成本与内层折外概率不一致")
+    if not (
+        np.array_equal(table["row_id"], held_out.index)
+        and np.array_equal(table["label"], held_out)
+        and np.array_equal(table["missing_fraction"], missing_fraction[~train])
         and table["fold"].eq(fold).all()
-        and table["threshold"].eq(info["threshold"]).all()
+        and table["threshold"].eq(threshold).all()
         and table["probability"].between(0, 1).all()
-        and np.array_equal(table["prediction"], table["probability"] >= info["threshold"])
+        and np.array_equal(table["prediction"], table["probability"] >= threshold)
     ):
         raise ValueError("折预测与已冻结划分、标签或阈值不一致")
+    if scores(table, high_missing) != info["metrics"]:
+        raise ValueError("外层折指标与逐行预测不一致")
+    if fresh:
+        seal(directory, key, FOLD_FILES)
     return table, info

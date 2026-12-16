@@ -14,7 +14,7 @@ from sklearn.pipeline import Pipeline
 import smart_maintenance
 from smart_maintenance.config import load_config
 from smart_maintenance.models.baseline import BaselineFeatures, ClassificationBaseline
-from smart_maintenance.pipeline import evaluate, read_report, run
+from smart_maintenance.pipeline import check_aps_holdout, evaluate, read_report, run
 
 
 def test_local_checkout_binding(monkeypatch, tmp_path: Path) -> None:
@@ -93,6 +93,7 @@ def test_aps_folds_official_rows_and_cost(tmp_path: Path, monkeypatch) -> None:
     assert Counter(i for rows in folds for i in rows) == dict.fromkeys(range(60), 2)
     (directory,) = (tmp_path / "classification/scania_aps/baseline").iterdir()
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["aps_shared_records"] == 0
     assert (manifest["train_rows"], manifest["test_rows"], manifest["split"]) == (
         60,
         5,
@@ -145,6 +146,42 @@ def test_non_aps_only_counts_and_preserves_old_artifacts(tmp_path: Path) -> None
         run(cfg)
 
 
+@pytest.mark.parametrize(
+    ("dataset", "reserved"),
+    [("vehicle_maintenance", "Need_Maintenance"), ("logistics", "Maintenance_Required")],
+)
+@pytest.mark.parametrize("keep_original", [False, True])
+def test_configured_target_is_never_a_predictor(
+    tmp_path: Path, dataset: str, reserved: str, keep_original: bool
+) -> None:
+    cfg = load_config([f"data={dataset}", "model.n_estimators=5", "model.n_jobs=1"])
+    cfg.paths.artifacts_dir = str(tmp_path)
+    cfg.data.path = str(tmp_path / "labels.csv")
+    cfg.data.target = "outcome"
+    data = pd.DataFrame({"signal": [0, 100] * 30, "outcome": [0, 1] * 30})
+    if keep_original:
+        data[reserved] = 1 - data["outcome"]
+    data.to_csv(cfg.data.path, index=False)
+    assert run(cfg) == {"n_false_positives": 0, "n_false_negatives": 0}
+    (run_dir,) = (tmp_path / "classification" / dataset / "baseline").iterdir()
+    manifest = json.loads((run_dir / "manifest.json").read_bytes())
+    assert manifest["target"] == "outcome" and manifest["required_raw_columns"] == ["signal"]
+    if keep_original:
+        assert reserved in manifest["excluded_columns"]
+    model = joblib.load(run_dir / "model.joblib")
+    assert model.predict(pd.DataFrame({"signal": [100, 0]})).tolist() == [1, 0]
+
+
+def test_holdout_counts_multiplicity_and_aligns_label_encodings() -> None:
+    train = pd.DataFrame({"class": ["neg", "pos", "neg"], "sensor": [0, 1, 2]})
+    test = pd.DataFrame({"sensor": [1.0, 0.0], "class": [1, 0]})
+    with pytest.raises(ValueError, match="全部包含"):
+        check_aps_holdout(train, test)
+    # 训练表中相同记录只有一份，多出的副本不重复计数。
+    assert check_aps_holdout(train, test.iloc[[0, 0, 1]]) == 2
+    assert check_aps_holdout(train, test.assign(**{"class": [0, 0]})) == 1
+
+
 def test_aps_rejects_duplicate_table_and_underpopulated_folds(tmp_path: Path) -> None:
     cfg = load_config(["data=scania_aps"])
     cfg.data.train_path = str(tmp_path / "first.csv")
@@ -154,6 +191,9 @@ def test_aps_rejects_duplicate_table_and_underpopulated_folds(tmp_path: Path) ->
     table.to_csv(cfg.data.train_path, index=False)
     table.to_csv(cfg.data.test_path, index=False)
     with pytest.raises(ValueError, match="完全相同"):
+        run(cfg)
+    table.iloc[[5, 2, 0, 1]].to_csv(cfg.data.test_path, index=False)
+    with pytest.raises(ValueError, match="全部包含"):
         run(cfg)
     table.iloc[::-1][["sensor", "class"]].astype({"sensor": float}).to_csv(
         cfg.data.test_path, index=False

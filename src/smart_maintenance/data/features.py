@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from math import isfinite
+from numbers import Real
 from typing import Any
 
 import numpy as np
@@ -49,10 +51,8 @@ def _trip_features(g: pd.DataFrame, dt_s: float | None) -> pd.Series:
     elapsed = np.diff(g["t"].to_numpy(dtype=float))
     if (elapsed <= 0).any():
         raise ValueError("同一行程内的时间戳必须唯一")
-    if dt_s is not None and elapsed.size:
-        if not np.allclose(elapsed, elapsed[0]):
-            raise ValueError("不等间隔行程不能指定固定采样间隔")
-        elapsed.fill(dt_s)
+    if dt_s is not None and elapsed.size and not np.allclose(elapsed, dt_s):
+        raise ValueError("不等间隔行程或时间戳与指定的固定采样间隔不一致")
     accel = np.diff(speed) / elapsed
     speeding = speed[:-1] > SPEEDING_THRESHOLD
     idle = (speed[:-1] < IDLE_SPEED) & (rpm[:-1] > 0)
@@ -80,7 +80,7 @@ def build_driving_features(trips: pd.DataFrame, dt_s: float | None = None) -> pd
 
     Args:
         trips: 列需含 REQUIRED_COLUMNS，t 为行程内相对秒数。
-        dt_s: 仅等间隔数据可显式指定固定秒数，默认使用真实时间差。
+        dt_s: 可用于核对等间隔数据的采样秒数。始终按时间戳的真实秒差计算。
 
     Returns:
         车辆级特征, 索引为 VehId, 含急加速/急减速频率(每百公里)、超速比、
@@ -91,7 +91,9 @@ def build_driving_features(trips: pd.DataFrame, dt_s: float | None = None) -> pd
         raise KeyError(f"trips 缺少列 {missing}")
     if trips.empty or trips[["VehId", "Trip"]].isna().any().any():
         raise ValueError("行程不能为空且必须提供车辆和行程标识")
-    if dt_s is not None and (not np.isfinite(dt_s) or dt_s <= 0):
+    if dt_s is not None and (
+        not isinstance(dt_s, Real) or isinstance(dt_s, bool) or not isfinite(dt_s) or dt_s <= 0
+    ):
         raise ValueError("固定采样间隔必须是有限正数")
     samples = trips[["t", "speed_kmh"]].to_numpy(dtype=float)
     if not np.isfinite(samples).all() or (samples < 0).any():
@@ -110,7 +112,6 @@ def build_driving_features(trips: pd.DataFrame, dt_s: float | None = None) -> pd
             "harsh_brake_count": "sum",
             "duration_s": "sum",
             "speeding_s": "sum",
-            "cold_start": "sum",
             "rpm_observed_s": "sum",
             "idle_s": "sum",
             "rpm_mean": "mean",
@@ -123,6 +124,7 @@ def build_driving_features(trips: pd.DataFrame, dt_s: float | None = None) -> pd
     distance = veh["distance_km"].replace(0, np.nan)
     veh["harsh_accel_per_100km"] = veh["harsh_accel_count"] * 100 / distance
     veh["harsh_brake_per_100km"] = veh["harsh_brake_count"] * 100 / distance
+    veh["cold_start"] = by_vehicle["cold_start"].sum(min_count=1)
     veh["cold_start_ratio"] = by_vehicle["cold_start"].mean()
     return veh
 

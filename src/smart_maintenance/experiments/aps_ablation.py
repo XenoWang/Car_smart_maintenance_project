@@ -15,13 +15,12 @@ from omegaconf import DictConfig, OmegaConf, open_dict
 from sklearn.model_selection import StratifiedKFold
 
 from smart_maintenance.config import load_config
-from smart_maintenance.data.aps_features import HISTOGRAM_GROUPS, bin_names
+from smart_maintenance.data.aps_features import HISTOGRAM_GROUPS, histogram_features
 from smart_maintenance.data.loaders import load_aps_table
 from smart_maintenance.data.preprocessing import binarize_target
 from smart_maintenance.evaluate.metrics import find_cost_optimal_threshold
 from smart_maintenance.experiments.aps_report import VARIANTS, scores, summarize, write_report
 from smart_maintenance.experiments.aps_store import (
-    FOLD_FILES,
     REPORT_FILES,
     digest_file,
     exclusive_run,
@@ -34,7 +33,7 @@ from smart_maintenance.experiments.aps_store import (
     verify,
 )
 from smart_maintenance.models.baseline import BaselineFeatures, ClassificationBaseline
-from smart_maintenance.pipeline import aps_threshold_grid, build_classifier
+from smart_maintenance.pipeline import aps_threshold_grid, build_classifier, check_aps_holdout
 from smart_maintenance.utils.io import load_artifact, load_json, save_artifact, save_json
 
 
@@ -73,12 +72,32 @@ def _validate_config(cfg: DictConfig) -> None:
             raise ValueError(f"实验参数 {key} 必须为正整数")
     if opt.outer_folds < 2 or opt.min_winning_folds > opt.outer_folds:
         raise ValueError("外层折数或最低改善折数不合法")
-    if not 0 < opt.confidence < 1 or not 0 <= opt.high_missing_fraction <= 1:
-        raise ValueError("区间置信水平或高缺失比例不合法")
+    if any(
+        type(value) not in (int, float) or not 0 <= value <= 1
+        for value in (
+            opt.high_missing_fraction,
+            cfg.data.missing_threshold,
+            cfg.features.corr_threshold,
+        )
+    ):
+        raise ValueError("缺失比例和相关性阈值须在 0 到 1 之间")
+    if type(opt.confidence) not in (int, float) or not 0 < opt.confidence < 1:
+        raise ValueError("区间置信水平必须在 0 与 1 之间")
+    variance = cfg.features.min_variance
+    if type(variance) not in (int, float) or not np.isfinite(variance) or variance < 0:
+        raise ValueError("最小方差必须为非负有限数")
     if tuple(opt.histogram_groups) != HISTOGRAM_GROUPS:
         raise ValueError("必须使用已确认的七组 APS 直方图")
-    if type(cfg.seed) is not int or type(cfg.model.random_state) is not int:
-        raise ValueError("实验必须指定整数随机种子")
+    for seed in (cfg.seed, cfg.model.random_state):
+        if type(seed) is not int or not 0 <= seed < 2**32:
+            raise ValueError("实验必须指定 32 位无符号整数随机种子")
+    model = cfg.model
+    if type(model.n_estimators) is not int or model.n_estimators < 1:
+        raise ValueError("每次拟合的树数必须为正整数")
+    if type(model.n_jobs) is not int or not model.n_jobs:
+        raise ValueError("并行度必须为非零整数")
+    if model.max_depth is not None and (type(model.max_depth) is not int or model.max_depth < 1):
+        raise ValueError("森林深度必须为正整数或留空")
 
 
 def _read_samples(path: Path, rows: int, width: int) -> tuple[pd.DataFrame, pd.Series]:
@@ -92,10 +111,11 @@ def _read_samples(path: Path, rows: int, width: int) -> tuple[pd.DataFrame, pd.S
         raise ValueError("APS 原始特征必须是列名唯一的数值字段")
     if np.isinf(frame.to_numpy(dtype=float)).any():
         raise ValueError("APS 原始字段包含无穷值")
+    # 一次只检查一组，及早发现 A2 无法计算或衍生列覆盖原始列的情况。
     for group in HISTOGRAM_GROUPS:
-        names = bin_names(group)
-        if not set(names).issubset(frame.columns) or (frame[names] < 0).any().any():
-            raise ValueError(f"直方图 {group} 缺少原始分箱或包含负计数")
+        derived = histogram_features(frame, (group,))
+        if not frame.columns.intersection(derived.columns).empty:
+            raise ValueError(f"直方图 {group} 衍生列与原始字段重名")
     return frame, labels
 
 
@@ -121,9 +141,7 @@ def split_plan(labels: pd.Series, outer: int, inner: int, seed: int) -> pd.DataF
     return plan
 
 
-def _prepare(
-    cfg: DictConfig, resume: Path | None
-) -> tuple[Path, str, pd.DataFrame, pd.Series, pd.DataFrame]:
+def _plan(cfg: DictConfig) -> tuple[pd.DataFrame, pd.Series, pd.DataFrame, dict[str, Any]]:
     _validate_config(cfg)
     opt = cfg.ablation
     path = Path(cfg.data.train_path).resolve()
@@ -136,8 +154,14 @@ def _prepare(
     if int(labels.sum()) != opt.expected_train_positives or digest_file(path) != fingerprint:
         raise ValueError("训练正例数不符或读取期间训练文件已变化")
     splits = split_plan(labels, opt.outer_folds, cfg.evaluate.oof_folds, cfg.seed)
-    metadata = identity(cfg, fingerprint, splits)
-    run, key = open_run(Path(opt.output_dir), resume, metadata, splits)
+    return frame, labels, splits, identity(cfg, fingerprint, splits)
+
+
+def _prepare(
+    cfg: DictConfig, resume: Path | None
+) -> tuple[Path, str, pd.DataFrame, pd.Series, pd.DataFrame]:
+    frame, labels, splits, metadata = _plan(cfg)
+    run, key = open_run(Path(cfg.ablation.output_dir), resume, metadata, splits)
     return run, key, frame, labels, splits
 
 
@@ -164,7 +188,10 @@ def _process_peak() -> int | None:
         if sys.platform == "win32":
             import psutil
 
-            return int(psutil.Process().memory_info().peak_wset)
+            try:
+                return int(psutil.Process().memory_info().peak_wset)
+            except psutil.Error:
+                return None
         import resource
 
         return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * (
@@ -290,7 +317,6 @@ def _run_fold(
     labels: pd.Series,
     membership: np.ndarray,
     directory: Path,
-    key: str,
 ) -> None:
     train = membership > 0
     start = time.perf_counter()
@@ -311,13 +337,15 @@ def _run_fold(
             process_peak_rss_bytes=_process_peak(),
         )
         save_json(info, directory / "fold.json")
-        seal(directory, key, FOLD_FILES)
     finally:
         if own_trace:
             tracemalloc.stop()
 
 
-def _collect(
+FoldRecords = dict[tuple[str, int], tuple[pd.DataFrame, dict[str, Any]]]
+
+
+def _fold_records(
     cfg: DictConfig,
     run: Path,
     key: str,
@@ -326,34 +354,123 @@ def _collect(
     splits: pd.DataFrame,
     *,
     fit_missing: bool,
-) -> dict[str, Any]:
+) -> FoldRecords:
+    """先核对所有已完成折，任何一折损坏时都不开始新的拟合。"""
+    grid = aps_threshold_grid(cfg)
+    missing = frame.isna().mean(axis=1)
+    loaded: FoldRecords = {}
+    pending = []
+    for name in VARIANTS:
+        for fold in range(1, cfg.ablation.outer_folds + 1):
+            directory = run / name / f"fold-{fold:02d}"
+            membership = splits[f"inner_{fold}"]
+            if (directory / "complete.json").is_file():
+                loaded[name, fold] = read_fold(
+                    directory,
+                    key,
+                    name,
+                    fold,
+                    labels,
+                    membership,
+                    missing,
+                    grid,
+                    cfg.ablation.high_missing_fraction,
+                )
+            else:
+                pending.append((name, fold, directory))
+    if fit_missing:
+        for name, fold, directory in pending:
+            print(f"{name} fold {fold}/{cfg.ablation.outer_folds}", flush=True)
+            membership = splits[f"inner_{fold}"]
+            _run_fold(cfg, name, fold, frame, labels, membership.to_numpy(), directory)
+            loaded[name, fold] = read_fold(
+                directory,
+                key,
+                name,
+                fold,
+                labels,
+                membership,
+                missing,
+                grid,
+                cfg.ablation.high_missing_fraction,
+                fresh=True,
+            )
+    return loaded
+
+
+def _aggregate(cfg: DictConfig, records: FoldRecords) -> dict[str, Any]:
+    if len(records) != len(VARIANTS) * cfg.ablation.outer_folds:
+        raise ValueError("比较结果不完整，不允许进入官方复评")
     tables: dict[str, pd.DataFrame] = {}
     results: dict[str, list[dict[str, Any]]] = {}
     for name in VARIANTS:
         parts = []
         results[name] = []
         for fold in range(1, cfg.ablation.outer_folds + 1):
-            directory = run / name / f"fold-{fold:02d}"
-            if not (directory / "complete.json").is_file():
-                if not fit_missing:
-                    raise ValueError("比较结果不完整，不允许进入官方复评")
-                print(f"{name} fold {fold}/{cfg.ablation.outer_folds}", flush=True)
-                _run_fold(
-                    cfg,
-                    name,
-                    fold,
-                    frame,
-                    labels,
-                    splits[f"inner_{fold}"].to_numpy(),
-                    directory,
-                    key,
-                )
-            valid = labels[splits["outer_fold"] == fold]
-            table, info = read_fold(directory, key, name, fold, valid)
+            table, info = records[name, fold]
             parts.append(table)
             results[name].append(info)
         tables[name] = pd.concat(parts).sort_values("row_id").reset_index(drop=True)
     return summarize(tables, results, cfg.ablation, cfg.seed)
+
+
+def _verified_summary(cfg: DictConfig, run: Path, records: FoldRecords) -> dict[str, Any]:
+    summary = _aggregate(cfg, records)
+    if load_json(run / "summary.json") != summary:
+        raise ValueError("重算的比较结果与已冻结记录不一致")
+    return summary
+
+
+def preflight(cfg: DictConfig, resume: Path | None = None) -> dict[str, Any]:
+    """只检查开发数据和已有折，不创建运行、不拟合、不读取官方测试表。"""
+    frame, labels, splits, metadata = _plan(cfg)
+    records: FoldRecords = {}
+    complete = False
+    if resume is not None:
+        run, key = open_run(Path(cfg.ablation.output_dir), resume, metadata, splits)
+        with exclusive_run(run, read_only=True):
+            complete = (run / "complete.json").is_file()
+            if complete:
+                verify(run, key, REPORT_FILES)
+            records = _fold_records(cfg, run, key, frame, labels, splits, fit_missing=False)
+            if complete:
+                _verified_summary(cfg, run, records)
+
+    def counts(values: pd.Series) -> dict[str, int]:
+        positives = int(values.sum())
+        return {"rows": len(values), "positive": positives, "negative": len(values) - positives}
+
+    folds = []
+    for fold in range(1, cfg.ablation.outer_folds + 1):
+        valid = splits["outer_fold"] == fold
+        folds.append(
+            {
+                "fold": fold,
+                "train": counts(labels[~valid]),
+                "validation": counts(labels[valid]),
+                "completed": [name for name in VARIANTS if (name, fold) in records],
+                "pending": [name for name in VARIANTS if (name, fold) not in records],
+            }
+        )
+    tasks = len(folds) * len(VARIANTS)
+    per_task = cfg.evaluate.oof_folds + 1
+    remaining = (tasks - len(records)) * per_task
+    return {
+        "stage": "preflight",
+        "run_id": resume.resolve().name if resume is not None else None,
+        "report_verified": complete,
+        "train_sha256": metadata["train_sha256"],
+        "splits_sha256": metadata["splits_sha256"],
+        "seed": cfg.seed,
+        "train": counts(labels),
+        "raw_features": frame.shape[1],
+        "folds": folds,
+        "inner_folds": cfg.evaluate.oof_folds,
+        "completed_variant_folds": len(records),
+        "total_fits": tasks * per_task,
+        "remaining_fits": remaining,
+        "remaining_trees": remaining * cfg.model.n_estimators,
+    }
 
 
 def compare(cfg: DictConfig, resume: Path | None = None) -> Path:
@@ -364,12 +481,12 @@ def compare(cfg: DictConfig, resume: Path | None = None) -> Path:
         complete = (run / "complete.json").is_file()
         if complete:
             verify(run, key, REPORT_FILES)
-        summary = _collect(cfg, run, key, frame, labels, splits, fit_missing=not complete)
-        if not complete:
-            write_report(run, summary)
+        records = _fold_records(cfg, run, key, frame, labels, splits, fit_missing=not complete)
+        if complete:
+            _verified_summary(cfg, run, records)
+        else:
+            write_report(run, _aggregate(cfg, records))
             seal(run, key, REPORT_FILES)
-        elif load_json(run / "summary.json") != summary:
-            raise ValueError("重算的比较结果与已冻结记录不一致")
     return run
 
 
@@ -378,11 +495,17 @@ def reevaluate(cfg: DictConfig, run_dir: Path, candidate: str) -> Path:
     run, key, frame, labels, splits = _prepare(cfg, run_dir)
     with exclusive_run(run):
         verify(run, key, REPORT_FILES)
-        summary = _collect(cfg, run, key, frame, labels, splits, fit_missing=False)
-        if load_json(run / "summary.json") != summary:
-            raise ValueError("候选依据与冻结记录不一致")
-    if candidate != "A0" and candidate not in summary["eligible"]:
-        raise ValueError("候选未达到晋级条件，保留 A0 并等待人工决策")
+        records = _fold_records(cfg, run, key, frame, labels, splits, fit_missing=False)
+        summary = _verified_summary(cfg, run, records)
+        if candidate != "A0" and candidate not in summary["eligible"]:
+            raise ValueError("候选未达到晋级条件，保留 A0 并等待人工决策")
+        return _official_run(cfg, run, key, frame, labels, candidate)
+
+
+def _official_run(
+    cfg: DictConfig, run: Path, key: str, frame: pd.DataFrame, labels: pd.Series, candidate: str
+) -> Path:
+    """调用方在核验、重训、冻结和计分的全过程持有运行锁。"""
     variants = ["A0"] if candidate == "A0" else ["A0", candidate]
     output = new_directory(run / "official")
     inner = _fold_ids(labels, cfg.evaluate.oof_folds, cfg.seed)
@@ -406,19 +529,31 @@ def reevaluate(cfg: DictConfig, run_dir: Path, candidate: str) -> Path:
     )
     if set(frame.columns) != set(test.columns) or digest_file(test_path) != test_hash:
         raise ValueError("官方测试字段不匹配或测试文件已变化")
+    overlap = check_aps_holdout(frame.assign(**{"class": labels}), test.assign(**{"class": truth}))
     results = {}
     for name, model in models.items():
         table = _predictions(model, test, truth, 0)
         save_table(table, output / name / "predictions.csv")
+        if digest_file(output / name / "model.joblib") != frozen[name]["model_sha256"]:
+            raise ValueError("官方复评期间冻结模型已变化")
         results[name] = scores(table, cfg.ablation.high_missing_fraction)
     save_json(
         {
             "stage": "official_reassessment",
             "public_test_previously_explored": True,
+            "aps_shared_records": overlap,
+            "candidate": candidate,
+            "run_id": output.name,
             "test_sha256": test_hash,
             "results": results,
             "comparison": key,
         },
         output / "official.json",
     )
+    model_files = (
+        f"{name}/{file}"
+        for name in variants
+        for file in ("fit.json", "inner_oof.csv", "model.joblib", "predictions.csv")
+    )
+    seal(output, key, ("frozen.json", "official.json", *model_files))
     return output
