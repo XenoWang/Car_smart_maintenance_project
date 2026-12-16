@@ -12,17 +12,26 @@ from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
 
+from smart_maintenance.data.aps_features import bin_names, histogram_features
 from smart_maintenance.data.features import selected_columns
 from smart_maintenance.data.preprocessing import category_name, category_values
 
 
 class BaselineFeatures(TransformerMixin, BaseEstimator):
     def __init__(
-        self, missing_threshold: float, min_variance: float, corr_threshold: float
+        self,
+        missing_threshold: float,
+        min_variance: float,
+        corr_threshold: float,
+        *,
+        add_indicator: bool = False,
+        histogram_groups: tuple[str, ...] = (),
     ) -> None:
         self.missing_threshold = missing_threshold
         self.min_variance = min_variance
         self.corr_threshold = corr_threshold
+        self.add_indicator = add_indicator
+        self.histogram_groups = histogram_groups
 
     @staticmethod
     def _inputs(
@@ -48,6 +57,14 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
             raise ValueError("分类标签索引必须与训练样本一致")
         if not 0 <= self.missing_threshold <= 1:
             raise ValueError("缺失率阈值必须在 [0, 1] 内")
+        if self.add_indicator and self.histogram_groups:
+            raise ValueError("本轮不允许组合缺失标记和直方图特征")
+        raw = X.columns
+        derived: list[str] = []
+        if self.histogram_groups:
+            extra = histogram_features(X, self.histogram_groups)
+            derived = extra.columns.tolist()
+            X = pd.concat([X, extra], axis=1, verify_integrity=True)
         missing = X.isna().mean()
         columns = X.columns[(missing <= self.missing_threshold) & (missing < 1)]
         if not len(columns):
@@ -58,7 +75,11 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
         # 整数列名可能与列位置不同，用掩码选择当前训练折的列。
         encoder = ColumnTransformer(
             [
-                ("numeric", SimpleImputer(strategy="median"), numeric_mask),
+                (
+                    "numeric",
+                    SimpleImputer(strategy="median", add_indicator=self.add_indicator),
+                    numeric_mask,
+                ),
                 (
                     "category",
                     OneHotEncoder(
@@ -77,7 +98,12 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
         if not selected:
             raise ValueError("训练折经过筛选后没有可用特征")
         # 拟合与筛选全部成功后再替换上一版输入契约和编码器。
-        self.input_columns_ = columns
+        required_bins = [name for group in self.histogram_groups for name in bin_names(group)]
+        self.input_columns_ = raw[raw.isin(columns) | raw.isin(required_bins)]
+        self.retained_columns_ = columns
+        self.histogram_groups_ = self.histogram_groups
+        self.derived_columns_ = derived
+        self.encoded_columns_ = encoded.columns.tolist()
         self.category_columns_ = categories
         self.escape_categories_ = True
         self.encoder_ = encoder
@@ -85,8 +111,16 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
         return self
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        groups = getattr(self, "histogram_groups_", ())
+        if groups:
+            # 不信任调用方提供的衍生列，始终从模型依赖的原始字段重新生成。
+            extra = histogram_features(X, groups)
+            X = pd.concat([X.drop(columns=self.derived_columns_, errors="ignore"), extra], axis=1)
         frame = self._inputs(
-            X, self.input_columns_, self.category_columns_, getattr(self, "escape_categories_", False)
+            X,
+            getattr(self, "retained_columns_", self.input_columns_),
+            self.category_columns_,
+            getattr(self, "escape_categories_", False),
         )
         return self.encoder_.transform(frame).loc[:, self.selected_columns_]
 

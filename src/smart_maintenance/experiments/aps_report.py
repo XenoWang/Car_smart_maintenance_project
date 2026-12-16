@@ -1,0 +1,236 @@
+"""APS 配对成本分析和离线报告。评估阶段不重新搜索阈值。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from omegaconf import DictConfig
+from sklearn.metrics import average_precision_score
+
+from smart_maintenance.evaluate.metrics import classification_summary, maintenance_cost
+from smart_maintenance.utils.io import atomic_output, save_json
+
+VARIANTS = ("A0", "A1", "A2")
+
+
+def error_counts(table: pd.DataFrame) -> dict[str, int]:
+    if table.empty:
+        return {"rows": 0, "fp": 0, "fn": 0, "cost": 0}
+    cost, fp, fn = maintenance_cost(table["label"], table["prediction"], 10, 500)
+    return {"rows": len(table), "fp": fp, "fn": fn, "cost": int(cost)}
+
+
+def scores(table: pd.DataFrame, high_missing: float) -> dict[str, Any]:
+    if set(table["label"]) != {0, 1} or not table["probability"].between(0, 1).all():
+        raise ValueError("评估需要两个类别和有效的预测概率")
+    counts = error_counts(table)
+    high = table["missing_fraction"] >= high_missing
+    return {
+        **counts,
+        "cost_per_10000": counts["cost"] * 10000 / len(table),
+        **classification_summary(table["label"], table["prediction"], table["probability"]),
+        "average_precision": float(average_precision_score(table["label"], table["probability"])),
+        "high_missing": error_counts(table[high]),
+        "low_missing": error_counts(table[~high]),
+    }
+
+
+def paired_comparison(
+    baseline: pd.DataFrame, candidate: pd.DataFrame, options: DictConfig, seed: int
+) -> dict[str, Any]:
+    """在真实类别内配对重采样，保留每条样本在两个方案的联合错误状态。"""
+    keys = ["row_id", "fold", "label"]
+    if not baseline["row_id"].is_unique or not baseline[keys].equals(candidate[keys]):
+        raise ValueError("两组外层预测的样本、折号和标签必须逐行一致且不重复")
+    reference, current = error_counts(baseline), error_counts(candidate)
+    truth = baseline["label"].to_numpy()
+    if set(truth) != {0, 1}:
+        raise ValueError("分层重采样需要正负两类")
+    delta = (candidate["prediction"].to_numpy() != truth).astype(int)
+    delta -= (baseline["prediction"].to_numpy() != truth).astype(int)
+    rng = np.random.default_rng(seed)
+    totals = np.zeros(options.bootstrap_samples, dtype=np.int64)
+    for label, weight in ((0, 10), (1, 500)):
+        # 每条记录的错误差只有 -1、0、1，抽三种差值的次数等价于逐行有放回抽样。
+        changes = delta[truth == label]
+        frequencies = np.bincount(changes + 1, minlength=3) / len(changes)
+        draws = rng.multinomial(len(changes), frequencies, size=len(totals))
+        totals += weight * (draws[:, 2] - draws[:, 0])
+    tail = (1 - options.confidence) / 2
+    low, high = np.quantile(totals, [tail, 1 - tail]).tolist()
+    fold_delta = {}
+    for fold in sorted(baseline["fold"].unique()):
+        rows = baseline["fold"] == fold
+        fold_delta[str(fold)] = (
+            error_counts(candidate[rows])["cost"] - error_counts(baseline[rows])["cost"]
+        )
+    wins = sum(diff < 0 for diff in fold_delta.values())
+    diff = current["cost"] - reference["cost"]
+    if diff >= 0:
+        status = "no_improvement"
+    elif current["fn"] > reference["fn"]:
+        status = "manual_review"
+    elif wins < options.min_winning_folds or high >= 0:
+        status = "inconclusive"
+    else:
+        status = "eligible"
+    return {
+        "cost_delta": diff,
+        "cost_delta_pct": 100 * diff / reference["cost"] if reference["cost"] else None,
+        "fp_delta": current["fp"] - reference["fp"],
+        "fn_delta": current["fn"] - reference["fn"],
+        "winning_folds": wins,
+        "fold_cost_deltas": fold_delta,
+        "paired_cost_interval": [low, high],
+        "status": status,
+    }
+
+
+def summarize(
+    tables: dict[str, pd.DataFrame],
+    results: dict[str, list[dict[str, Any]]],
+    options: DictConfig,
+    seed: int,
+) -> dict[str, Any]:
+    groups: dict[str, Any] = {}
+    for name in VARIANTS:
+        table, folds = tables[name], results[name]
+        if not np.array_equal(table["row_id"], np.arange(options.expected_train_rows)):
+            raise ValueError("外层验证的原始行号有遗漏或重复")
+        if len(folds) != options.outer_folds or not all(row["roundtrip"] for row in folds):
+            raise ValueError("外层折不完整或模型往返失败")
+        thresholds = [row["threshold"] for row in folds]
+        groups[name] = {
+            **scores(table, options.high_missing_fraction),
+            "thresholds": thresholds,
+            "threshold_std": float(np.std(thresholds)),
+            "fold_costs": [row["metrics"]["cost"] for row in folds],
+            "mean_selected": float(np.mean([len(row["features"]["selected"]) for row in folds])),
+            "added_generated": [len(row["features"]["generated"]) for row in folds],
+            "added_selected": [len(row["features"]["selected_added"]) for row in folds],
+            "mean_fit_seconds": float(np.mean([row["fit_seconds"] for row in folds])),
+            "peak_traced_bytes": max(row["peak_traced_bytes"] for row in folds),
+            "mean_model_bytes": float(np.mean([row["model_bytes"] for row in folds])),
+        }
+        if name != "A0":
+            paired = paired_comparison(tables["A0"], table, options, seed)
+            lost_columns = []
+            for base, trial in zip(results["A0"], folds, strict=True):
+                lost_columns.append(
+                    sorted(set(base["features"]["selected"]) - set(trial["features"]["selected"]))
+                )
+            paired["baseline_features_removed_by_fold"] = lost_columns
+            if not any(groups[name]["added_selected"]):
+                paired["status"] = "no_added_features"
+            groups[name]["comparison"] = paired
+    eligible = [name for name in VARIANTS[1:] if groups[name]["comparison"]["status"] == "eligible"]
+    eligible.sort(key=lambda name: (groups[name]["cost"], groups[name]["fn"], name))
+    return {
+        "stage": "nested_training_only",
+        "groups": groups,
+        "eligible": eligible,
+        "recommended": eligible[0] if eligible else "A0",
+        "confidence": options.confidence,
+        "bootstrap_samples": options.bootstrap_samples,
+        "high_missing_fraction": options.high_missing_fraction,
+    }
+
+
+def write_report(directory: Path, summary: dict[str, Any]) -> None:
+    from matplotlib.figure import Figure
+
+    groups = summary["groups"]
+    lines = [
+        "# APS 训练集嵌套交叉验证",
+        "",
+        f"建议保留或复评 **{summary['recommended']}**。未读取官方测试集，未切换默认模型。",
+        "",
+        "| 组别 | FP | FN | 总分 | 每万条 | 精确率 | 召回率 | AP | ROC-AUC | 阈值标准差 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for name, group in groups.items():
+        lines.append(
+            f"| {name} | {group['fp']} | {group['fn']} | {group['cost']} | "
+            f"{group['cost_per_10000']:.2f} | {group['precision']:.4f} | {group['recall']:.4f} | "
+            f"{group['average_precision']:.4f} | {group['roc_auc']:.4f} | {group['threshold_std']:.4f} |"
+        )
+    lines += [
+        "",
+        "| 组别 | 各折阈值 | 平均入选列数 | 新增列入选数（各折） | 平均拟合秒数 | 跟踪峰值 MiB | 平均模型 MiB |",
+        "|---|---|---:|---|---:|---:|---:|",
+    ]
+    for name, group in groups.items():
+        thresholds = ", ".join(f"{x:.4g}" for x in group["thresholds"])
+        lines.append(
+            f"| {name} | {thresholds} | {group['mean_selected']:.1f} | {group['added_selected']} | "
+            f"{group['mean_fit_seconds']:.2f} | {group['peak_traced_bytes'] / 2**20:.1f} | "
+            f"{group['mean_model_bytes'] / 2**20:.1f} |"
+        )
+    lines += [
+        "",
+        "拟合时间含每个外层折的内层拟合及外层重训。峰值为该组各折中最大的 Python 可跟踪分配量，"
+        "进程累计驻留峰值另见各折记录，两者不可混用。",
+        "",
+        f"下表为候选减 A0 的配对成本差，负数较好。按类别重采样 {summary['bootstrap_samples']} 次，"
+        f"给出 {summary['confidence']:.0%} 百分位区间，仅反映固定折外预测的抽样波动。",
+        "",
+        "| 组别 | 总分差 | 变化率 | FP 差 | FN 差 | 改善折数 | 配对区间 | 结论 |",
+        "|---|---:|---:|---:|---:|---:|---|---|",
+    ]
+    labels = {
+        "eligible": "可复评",
+        "inconclusive": "证据不足",
+        "manual_review": "漏报增加，人工决策",
+        "no_improvement": "成本未降低",
+        "no_added_features": "新增特征均被筛除",
+    }
+    for name in VARIANTS[1:]:
+        comparison = groups[name]["comparison"]
+        pct = comparison["cost_delta_pct"]
+        change = "无定义" if pct is None else f"{pct:+.2f}%"
+        low, high = comparison["paired_cost_interval"]
+        lines.append(
+            f"| {name} | {comparison['cost_delta']:+d} | {change} | {comparison['fp_delta']:+d} | "
+            f"{comparison['fn_delta']:+d} | {comparison['winning_folds']} | "
+            f"[{low:.1f}, {high:.1f}] | {labels[comparison['status']]} |"
+        )
+    lines += [
+        "",
+        "![每折成本和错误分解](comparison.png)",
+        "",
+        f"原始缺失率达到 {summary['high_missing_fraction']:.1%} 的样本划为高缺失组。"
+        "分组只用于诊断。每折配对差与不再入选的基线特征见 [详细数据](summary.json)。",
+        "",
+        "| 组别 | 高缺失样本数 | 高缺失 FP / FN | 低缺失样本数 | 低缺失 FP / FN |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for name, group in groups.items():
+        high_group, low_group = group["high_missing"], group["low_missing"]
+        lines.append(
+            f"| {name} | {high_group['rows']} | {high_group['fp']} / {high_group['fn']} | "
+            f"{low_group['rows']} | {low_group['fp']} / {low_group['fn']} |"
+        )
+    fig = Figure(figsize=(10, 4), layout="constrained")
+    left, right = fig.subplots(1, 2)
+    for name, group in groups.items():
+        left.plot(
+            range(1, len(group["fold_costs"]) + 1), group["fold_costs"], marker="o", label=name
+        )
+    left.set(xlabel="Outer fold", ylabel="APS cost", title="Held-out cost by fold")
+    left.set_xticks(range(1, len(groups["A0"]["fold_costs"]) + 1))
+    left.legend()
+    positive = [10 * groups[name]["fp"] for name in VARIANTS]
+    right.bar(VARIANTS, positive, label="10 x FP")
+    right.bar(
+        VARIANTS, [500 * groups[name]["fn"] for name in VARIANTS], bottom=positive, label="500 x FN"
+    )
+    right.set(title="Total cost by error type", ylabel="APS cost")
+    right.legend()
+    with atomic_output(directory / "comparison.png") as path:
+        fig.savefig(path, dpi=150)
+    with atomic_output(directory / "report.md") as path:
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    save_json(summary, directory / "summary.json")

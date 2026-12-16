@@ -118,21 +118,22 @@ def _find_header_row(path: Path) -> int:
     return 0
 
 
+def load_aps_table(path: str | Path) -> pd.DataFrame:
+    """仅读取指定的一张 APS 原始表，不访问其他划分。"""
+    skiprows = _find_header_row(Path(path))
+    table = _read_csv(path, skiprows=skiprows, na_values=["na"])
+    validate_columns(table, ["class"])
+    if table.empty:
+        raise ValueError("APS 数据表没有样本")
+    return table
+
+
 def load_scania_aps(
     train_path: str | Path, test_path: str | Path
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Scania APS: 171 维传感器 + class 标签 (缺失值以 'na' 表示)."""
-
-    def read_table(path: str | Path) -> pd.DataFrame:
-        skiprows = _find_header_row(Path(path))
-        table = _read_csv(path, skiprows=skiprows, na_values=["na"])
-        validate_columns(table, ["class"])
-        if table.empty:
-            raise ValueError("APS 数据表没有样本")
-        return table
-
-    train = read_table(train_path)
-    test = read_table(test_path)
+    """Scania APS 官方训练和测试表，含 170 个输入字段和 class 标签。"""
+    train = load_aps_table(train_path)
+    test = load_aps_table(test_path)
     if set(train.columns) != set(test.columns):
         raise ValueError("APS 训练和测试表字段不一致")
     return train, test

@@ -1,0 +1,13 @@
+# 仅供仓库实验入口使用。模型、预处理、折外网格及计分继承现有分类配置。
+output_dir: outputs/experiments/aps_feature_ablation
+outer_folds: 5
+min_winning_folds: 4
+bootstrap_samples: 10000
+confidence: 0.95
+# 只作分层诊断，按填充前原始字段的缺失比例统计。
+high_missing_fraction: 0.10
+histogram_groups: [ag, ay, az, ba, cn, cs, ee]
+expected_train_rows: 60000
+expected_train_positives: 1000
+expected_test_rows: 16000
+expected_features: 170

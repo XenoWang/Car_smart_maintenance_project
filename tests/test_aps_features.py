@@ -1,0 +1,105 @@
+"""无需真实车辆数据，直接核对缺失标记和七组直方图的数学边界。"""
+
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+import pytest
+from sklearn.base import clone
+
+from smart_maintenance.data.aps_features import histogram_features
+from smart_maintenance.models.baseline import BaselineFeatures
+
+GROUPS = ("ag", "ay", "az", "ba", "cn", "cs", "ee")
+
+
+def histograms() -> pd.DataFrame:
+    # 前两行同形、总量不同。其后依次为等分、全零、部分缺失、全缺失。
+    rows = [
+        [1, 3] + [0] * 8,
+        [2, 6] + [0] * 8,
+        [1, 1] + [0] * 8,
+        [0] * 10,
+        [2, np.nan] + [0] * 8,
+        [np.nan] * 10,
+    ]
+    return pd.DataFrame(
+        {f"{group}_{i:03d}": [row[i] for row in rows] for group in GROUPS for i in range(10)},
+        index=[19, 2, 48, 67, 12, 84],
+    )
+
+
+def test_histogram_scales_shapes_and_missingness() -> None:
+    raw = histograms()
+    raw.loc[19, "ee_009"] = 4
+    result = histogram_features(raw)
+    assert result.index.equals(raw.index)
+    assert result.shape == (6, 77)
+    assert result.loc[19, "ee_sum"] == 8
+    assert result.loc[19, "ee_ratio_009"] == 0.5
+    assert result.loc[19, "ag_sum"] == 4
+    assert result.loc[2, "ag_sum"] == 8
+    for group in GROUPS:
+        ratios = [f"{group}_ratio_{i:03d}" for i in range(10)]
+        assert result.loc[2, ratios].tolist() == [0.25, 0.75] + [0.0] * 8
+        assert result.loc[48, ratios].tolist() == [0.5, 0.5] + [0.0] * 8
+        assert result.loc[67, f"{group}_sum"] == 0
+        assert result.loc[67, ratios].isna().all()
+    assert result.loc[[12, 84]].isna().all().all()
+    assert raw.shape == (6, 70)
+
+
+def test_histogram_rejects_invalid_inputs() -> None:
+    raw = histograms()
+    with pytest.raises(ValueError, match="ag_003"):
+        histogram_features(raw.drop(columns="ag_003"))
+    for value in (-1, np.inf, -np.inf):
+        with pytest.raises(ValueError, match="计数"):
+            histogram_features(raw.assign(cn_008=value))
+
+
+def test_a1_indicator_is_fitted_only_on_retained_training_columns() -> None:
+    data = pd.DataFrame(
+        {
+            "signal": [1.0, 3.0, np.nan, 5.0],
+            "stable": [8, 5, 2, 1],
+            "sparse": [np.nan, 3, np.nan, np.nan],
+        },
+        index=[8, 5, 21, 4],
+    )
+    y = np.array([0, 0, 1, 1])
+    base = BaselineFeatures(0.5, 0, 1).fit(data, y)
+    model = clone(BaselineFeatures(0.5, 0, 1, add_indicator=True)).fit(data, y)
+    probe = pd.DataFrame({"signal": [3, np.nan], "stable": [np.nan, np.nan]}, index=[41, 20])
+    # 中位数恰好等于真实观测 3，A0 无法区别。stable 在验证时才缺失，不得新建标记。
+    assert base.transform(probe).to_numpy().tolist() == [[3, 3.5], [3, 3.5]]
+    observed = model.transform(probe)
+    assert observed.index.equals(probe.index)
+    assert observed.columns.tolist() == [
+        "numeric__signal",
+        "numeric__stable",
+        "numeric__missingindicator_signal",
+    ]
+    assert observed.to_numpy().tolist() == [[3, 3.5, 0], [3, 3.5, 1]]
+
+
+def test_a2_derives_before_imputation_and_preserves_raw_contract(tmp_path: Path) -> None:
+    data = histograms()
+    transformer = clone(BaselineFeatures(0.5, 0, 1, histogram_groups=GROUPS))
+    transformer.fit(data, np.array([0, 0, 1, 1, 0, 1]))
+    path = tmp_path / "transform.joblib"
+    joblib.dump(transformer, path)
+    restored = joblib.load(path)
+    # 有效总量 0、2、4、8 的中位数为 3。缺箱不能先按各箱中位数补完后再求和。
+    probe = data.loc[[12, 67, 19], ::-1].assign(ag_sum=999, ag_ratio_000=99)
+    result = restored.transform(probe)
+    assert result["numeric__ag_sum"].tolist() == [3, 0, 4]
+    assert result["numeric__ag_ratio_000"].tolist() == [0.25, 0.25, 0.25]
+    assert not any("missingindicator" in col for col in result)
+    with pytest.raises(ValueError, match="ee_009"):
+        restored.transform(probe.drop(columns="ee_009"))
+    with pytest.raises(ValueError, match="组合"):
+        BaselineFeatures(0.5, 0, 1, add_indicator=True, histogram_groups=GROUPS).fit(
+            data, np.array([0, 0, 1, 1, 0, 1])
+        )

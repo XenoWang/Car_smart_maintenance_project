@@ -90,22 +90,58 @@ def _threshold(value: object) -> float:
     return float(value)
 
 
+def aps_threshold_grid(cfg: DictConfig) -> np.ndarray:
+    """普通训练和特征对照共享同一计分契约与候选顺序。"""
+    if (cfg.data.cost.fp, cfg.data.cost.fn) != (10, 500):
+        raise ValueError("APS 官方成本固定为误报 10、漏报 500")
+    grid = cfg.evaluate.threshold_grid
+    start, stop = _threshold(grid.start), _threshold(grid.stop)
+    if start >= stop or type(grid.count) is not int or grid.count < 2:
+        raise ValueError("无效的 APS 阈值搜索范围或候选数")
+    if type(cfg.evaluate.oof_folds) is not int or cfg.evaluate.oof_folds < 2:
+        raise ValueError("APS 折数必须为不小于 2 的整数")
+    return np.linspace(start, stop, grid.count)
+
+
+def build_classifier(
+    cfg: DictConfig, *, add_indicator: bool = False, histogram_groups: tuple[str, ...] = ()
+) -> Pipeline:
+    """每次创建独立森林，默认特征路径与普通分类基线相同。"""
+    return Pipeline(
+        [
+            (
+                "features",
+                BaselineFeatures(
+                    cfg.data.missing_threshold,
+                    cfg.features.min_variance,
+                    cfg.features.corr_threshold,
+                    add_indicator=add_indicator,
+                    histogram_groups=histogram_groups,
+                ),
+            ),
+            (
+                "forest",
+                RandomForestClassifier(
+                    n_estimators=cfg.model.n_estimators,
+                    max_depth=cfg.model.max_depth,
+                    class_weight=cfg.model.class_weight,
+                    random_state=cfg.model.random_state,
+                    n_jobs=cfg.model.n_jobs,
+                ),
+            ),
+        ]
+    )
+
+
 def run(cfg: DictConfig) -> dict[str, Any]:
     root = _experiment_dir(cfg)
     if cfg.experiment.resume:
         raise ValueError("分类基线只允许从零训练。请使用 experiment.resume=false。")
     aps = cfg.data.name == "scania_aps"
-    if aps and (cfg.data.cost.fp, cfg.data.cost.fn) != (10, 500):
-        raise ValueError("APS 官方成本固定为误报 10、漏报 500")
     if aps and Path(cfg.data.train_path).resolve() == Path(cfg.data.test_path).resolve():
         raise ValueError("APS 官方训练文件和测试文件必须不同")
     if aps:
-        grid = cfg.evaluate.threshold_grid
-        start, stop = _threshold(grid.start), _threshold(grid.stop)
-        if start >= stop or type(grid.count) is not int or grid.count < 2:
-            raise ValueError("无效的 APS 阈值搜索范围或候选数")
-        if type(cfg.evaluate.oof_folds) is not int or cfg.evaluate.oof_folds < 2:
-            raise ValueError("APS 折数必须为不小于 2 的整数")
+        grid = aps_threshold_grid(cfg)
     else:
         threshold = _threshold(cfg.evaluate.threshold)
 
@@ -133,28 +169,7 @@ def run(cfg: DictConfig) -> dict[str, Any]:
         raise ValueError("二分类训练集必须同时包含正类与负类")
     if aps and y_train.value_counts().min() < cfg.evaluate.oof_folds:
         raise ValueError("APS 每类训练样本数不能少于折数")
-    estimator = Pipeline(
-        [
-            (
-                "features",
-                BaselineFeatures(
-                    cfg.data.missing_threshold,
-                    cfg.features.min_variance,
-                    cfg.features.corr_threshold,
-                ),
-            ),
-            (
-                "forest",
-                RandomForestClassifier(
-                    n_estimators=cfg.model.n_estimators,
-                    max_depth=cfg.model.max_depth,
-                    class_weight=cfg.model.class_weight,
-                    random_state=cfg.model.random_state,
-                    n_jobs=cfg.model.n_jobs,
-                ),
-            ),
-        ]
-    )
+    estimator = build_classifier(cfg)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:8]
     directory = root / run_id
     with start_run(
@@ -172,7 +187,7 @@ def run(cfg: DictConfig) -> dict[str, Any]:
                 oof,
                 cfg.data.cost.fp,
                 cfg.data.cost.fn,
-                thresholds=np.linspace(start, stop, grid.count),
+                thresholds=grid,
             )
         estimator.fit(X_train, y_train)
         model = ClassificationBaseline(estimator, threshold)

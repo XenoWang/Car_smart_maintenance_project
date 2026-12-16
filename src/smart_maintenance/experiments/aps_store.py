@@ -1,0 +1,170 @@
+"""APS 实验的运行身份、逐折提交与恢复检查。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import platform
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from importlib.metadata import version
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import numpy as np
+import pandas as pd
+from omegaconf import DictConfig, OmegaConf
+
+from smart_maintenance.utils.io import atomic_output, load_json, save_json
+
+FOLD_FILES = ("model.joblib", "inner_oof.csv", "predictions.csv", "fold.json")
+REPORT_FILES = ("summary.json", "report.md", "comparison.png")
+
+
+def digest_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def digest_object(value: Any) -> str:
+    data = json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def save_table(table: pd.DataFrame, path: Path) -> None:
+    with atomic_output(path) as temp:
+        table.to_csv(temp, index=False, lineterminator="\n")
+
+
+def new_directory(root: Path) -> Path:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    path = root / f"{stamp}-{uuid4().hex[:8]}"
+    path.mkdir(parents=True, exist_ok=False)
+    return path
+
+
+@contextmanager
+def exclusive_run(run: Path) -> Iterator[None]:
+    """拒绝同时恢复同一目录。进程退出时操作系统释放文件锁。"""
+    with (run / ".lock").open("a+b") as handle:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("无法锁定实验目录，请确认没有其他进程正在写入") from exc
+        yield
+
+
+def identity(cfg: DictConfig, train_hash: str, splits: pd.DataFrame) -> dict[str, Any]:
+    package = Path(__file__).resolve().parents[1]
+    sources = {
+        path.relative_to(package).as_posix(): digest_file(path)
+        for path in sorted(package.rglob("*.py"))
+    }
+    # 只保存实验所需字段，不导出全局环境或追踪服务配置。
+    config = {
+        name: OmegaConf.to_container(cfg[name], resolve=True)
+        for name in ("data", "model", "features", "evaluate", "ablation")
+    }
+    return {
+        "protocol": "aps-nested-v1",
+        "seed": cfg.seed,
+        "config": config,
+        "train_sha256": train_hash,
+        "source_sha256": digest_object(sources),
+        "splits_sha256": hashlib.sha256(
+            splits.to_csv(index=False, lineterminator="\n").encode()
+        ).hexdigest(),
+        "versions": {
+            "python": platform.python_version(),
+            "system": platform.system(),
+            **{
+                name: version(name)
+                for name in (
+                    "smart-maintenance",
+                    "numpy",
+                    "pandas",
+                    "scipy",
+                    "scikit-learn",
+                    "joblib",
+                    "omegaconf",
+                )
+            },
+        },
+    }
+
+
+def open_run(
+    root: Path, resume: Path | None, metadata: dict[str, Any], splits: pd.DataFrame
+) -> tuple[Path, str]:
+    if resume is None:
+        run = new_directory(root)
+        save_table(splits, run / "splits.csv")
+        save_json({"run_id": run.name, **metadata}, run / "manifest.json")
+    else:
+        run = resume.resolve(strict=True)
+        if run.parent != root.resolve() or not run.is_dir():
+            raise ValueError("恢复目录必须是本实验输出根目录下的一次运行")
+        if digest_object(load_json(run / "manifest.json")) != digest_object(
+            {"run_id": run.name, **metadata}
+        ):
+            raise ValueError("实验身份不一致，数据、配置、代码、环境或划分已经变化")
+    if digest_file(run / "splits.csv") != metadata["splits_sha256"]:
+        raise ValueError("保存的折划分已损坏")
+    return run, digest_object({"run_id": run.name, **metadata})
+
+
+def _marker(directory: Path, key: str, files: tuple[str, ...]) -> dict[str, Any]:
+    return {
+        "identity": key,
+        "directory": directory.name,
+        "files": {name: digest_file(directory / name) for name in files},
+    }
+
+
+def seal(directory: Path, key: str, files: tuple[str, ...]) -> None:
+    """所有产物成功落盘后才发布完成标记。"""
+    save_json(_marker(directory, key, files), directory / "complete.json")
+
+
+def verify(directory: Path, key: str, files: tuple[str, ...]) -> None:
+    if load_json(directory / "complete.json") != _marker(directory, key, files):
+        raise ValueError(f"实验产物与完成标记不匹配: {directory.name}")
+
+
+def read_fold(
+    directory: Path,
+    key: str,
+    variant: str,
+    fold: int,
+    labels: pd.Series,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """仅核对归档字节和表格，不反序列化历史森林。"""
+    verify(directory, key, FOLD_FILES)
+    info = load_json(directory / "fold.json")
+    table = pd.read_csv(directory / "predictions.csv", float_precision="round_trip")
+    if info["variant"] != variant or info["fold"] != fold:
+        raise ValueError("折记录的组别或折号不匹配")
+    if not (
+        np.array_equal(table["row_id"], labels.index)
+        and np.array_equal(table["label"], labels)
+        and table["fold"].eq(fold).all()
+        and table["threshold"].eq(info["threshold"]).all()
+        and table["probability"].between(0, 1).all()
+        and np.array_equal(table["prediction"], table["probability"] >= info["threshold"])
+    ):
+        raise ValueError("折预测与已冻结划分、标签或阈值不一致")
+    return table, info
