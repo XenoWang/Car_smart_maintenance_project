@@ -148,6 +148,10 @@ smart-maintenance train -o experiment.mlflow_enabled=true
 - [ ] C-MAPSS LSTM/Transformer RUL 建模（GPU: torch cu128）
 - [ ] FastAPI 推理服务 + 前端展示
 
+## 许可证
+
+本项目原创代码和文档采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE)。第三方依赖和数据集仍遵循各自的许可条款，详见[数据说明](data/README.md)。
+
 ## 🙏 数据鸣谢
 
 本项目使用了以下公开数据集，特此致谢：

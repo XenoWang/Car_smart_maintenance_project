@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "车辆智能保养周期推荐系统：数据处理 → 特征工程 → 模块权重/驾驶行为评分建模 → 个性化周期推荐"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { file = "LICENSE" }
 dependencies = [
   # ---- 数据处理 ----
   "pandas>=2.2",
