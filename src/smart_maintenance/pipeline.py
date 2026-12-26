@@ -20,7 +20,7 @@ from sklearn.pipeline import Pipeline
 
 from smart_maintenance.data.loaders import LOGISTICS_TARGET, VEHICLE_TARGET, load_dataset
 from smart_maintenance.data.preprocessing import binarize_target
-from smart_maintenance.evaluate.metrics import find_cost_optimal_threshold
+from smart_maintenance.evaluate.metrics import decision_threshold, find_cost_optimal_threshold
 from smart_maintenance.models.baseline import BaselineFeatures, ClassificationBaseline
 from smart_maintenance.recommend.policy import (
     DEFAULT_SCHEDULES,
@@ -93,18 +93,12 @@ def _metrics_digest(metrics: dict[str, int]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def _threshold(value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
-        raise ValueError("分类阈值必须是 [0, 1] 内的数值")
-    return float(value)
-
-
 def aps_threshold_grid(cfg: DictConfig) -> np.ndarray:
     """普通训练和特征对照共享同一计分契约与候选顺序。"""
     if (cfg.data.cost.fp, cfg.data.cost.fn) != (10, 500):
         raise ValueError("APS 官方成本固定为误报 10、漏报 500")
     grid = cfg.evaluate.threshold_grid
-    start, stop = _threshold(grid.start), _threshold(grid.stop)
+    start, stop = decision_threshold(grid.start), decision_threshold(grid.stop)
     if start >= stop or type(grid.count) is not int or grid.count < 2:
         raise ValueError("无效的 APS 阈值搜索范围或候选数")
     if type(cfg.evaluate.oof_folds) is not int or cfg.evaluate.oof_folds < 2:
@@ -152,7 +146,7 @@ def run(cfg: DictConfig) -> dict[str, Any]:
     if aps:
         grid = aps_threshold_grid(cfg)
     else:
-        threshold = _threshold(cfg.evaluate.threshold)
+        threshold = decision_threshold(cfg.evaluate.threshold)
 
     train, official_test = load_dataset(cfg)
     target = cfg.data.target
@@ -285,7 +279,7 @@ def read_report(cfg: DictConfig) -> dict[str, Any]:
         or any(manifest.get(key) != value for key, value in expected.items())
     ):
         raise ValueError("分类报告与运行目录、数据集或实验配置不匹配")
-    threshold = _threshold(manifest.get("threshold"))
+    threshold = decision_threshold(manifest.get("threshold"))
     metrics = load_json(path)
     counts = {"n_false_positives", "n_false_negatives"}
     keys = counts | {"total_cost"} if cfg.data.name == "scania_aps" else counts

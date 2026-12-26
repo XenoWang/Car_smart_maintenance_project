@@ -23,7 +23,7 @@ from smart_maintenance.experiments.aps_report import scores
 from smart_maintenance.utils.io import atomic_output, load_json, save_json
 
 FOLD_FILES = ("model.joblib", "inner_oof.csv", "predictions.csv", "fold.json")
-REPORT_FILES = ("summary.json", "report.md", "comparison.png")
+REPORT_FILES = ("summary.json", "report.md", "comparison.png", "precision_recall.png")
 
 
 def digest_file(path: Path) -> str:
@@ -147,6 +147,35 @@ def verify(directory: Path, key: str, files: tuple[str, ...]) -> None:
         raise ValueError(f"实验产物与完成标记不匹配: {directory.name}")
 
 
+def _check_features(record: dict[str, Any], variant: str) -> None:
+    """晋级依赖实际入选的新增列，不能直接信任归档中的入选数量。"""
+    selected = record["selected"]
+    generated = record["generated"]
+    kept = record["retained_before_encoding"]
+    original = set(record["required_raw"])
+    possible = {f"numeric__{name}" for name in kept}
+    if variant == "A1":
+        indicators = {f"numeric__missingindicator_{name}" for name in kept}
+        if not set(generated) <= indicators or possible.intersection(generated):
+            raise ValueError("缺失标记与保留列不一致")
+        possible.update(generated)
+    elif variant == "A2":
+        if {f"numeric__{name}" for name in kept if name not in original} != possible.intersection(
+            generated
+        ):
+            raise ValueError("直方图衍生列与保留列不一致")
+    elif generated:
+        raise ValueError("基线不应包含新增特征")
+    if (
+        not selected
+        or len(set(selected)) != len(selected)
+        or len(set(generated)) != len(generated)
+        or not set(selected) <= possible
+        or record["selected_added"] != [name for name in generated if name in selected]
+    ):
+        raise ValueError("入选特征与生成记录不一致")
+
+
 def read_fold(
     directory: Path,
     key: str,
@@ -170,6 +199,10 @@ def read_fold(
     held_out = labels[~train]
     if info["variant"] != variant or info["fold"] != fold:
         raise ValueError("折记录的组别或折号不匹配")
+    if len(info["inner_features"]) != membership[train].nunique():
+        raise ValueError("内层特征记录与折数不一致")
+    for record in [info["features"], *info["inner_features"]]:
+        _check_features(record, variant)
     if not (
         info["train_rows"] == int(train.sum())
         and info["roundtrip"] is True

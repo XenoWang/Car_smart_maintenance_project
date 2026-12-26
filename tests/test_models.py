@@ -119,6 +119,34 @@ def test_survival_named_array_uses_step_integral() -> None:
     assert model.expected_time_to_service(data).tolist() == pytest.approx([expected] * 3)
 
 
+def test_multiple_targets_do_not_replace_single_output_models() -> None:
+    target = pd.Series([0, 1] * 24)
+    data = pd.DataFrame({"signal": target})
+    multi = pd.DataFrame({"a": target, "b": 1 - target})
+    forest = ModuleWeightModel(n_estimators=5, class_weight=None).fit(data, target)
+    score = DrivingScoreModel().fit(data, target)
+    before = score.predict(data)
+    with pytest.raises(ValueError, match="一维"):
+        forest.fit(data, multi)
+    with pytest.raises(ValueError, match="一维"):
+        forest.incremental_fit(data, multi, 2)
+    with pytest.raises(ValueError, match="一维"):
+        score.fit(data, multi)
+    assert forest.n_estimators_trained == 5
+    assert forest.predict(data).tolist() == target.tolist()
+    pd.testing.assert_series_equal(score.predict(data), before)
+    forest.threshold = np.nan
+    with pytest.raises(ValueError, match="阈值"):
+        forest.predict(data)
+
+
+def test_score_target_span_cannot_wrap_as_signed_integer() -> None:
+    data = pd.DataFrame({"signal": [-1.0, 1.0]})
+    target = pd.Series([-(2**62), 2**62], dtype="int64")
+    scores = DrivingScoreModel(alpha=0).fit(data, target).predict(data)
+    np.testing.assert_allclose(scores, [1.0, 0.0], atol=1e-12)  # 单列无正则，端点可精确拟合
+
+
 def test_failed_increment_does_not_consume_the_next_tree_budget() -> None:
     labels = pd.Series([0, 1] * 24)
     data = pd.DataFrame({0: labels, 1: 0})

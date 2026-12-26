@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from math import isfinite
+from numbers import Real
+
 import numpy as np
 import pandas as pd
 from sklearn.impute import SimpleImputer
@@ -29,6 +32,8 @@ def report_missing(df: pd.DataFrame) -> pd.Series:
 
 def drop_high_missing(df: pd.DataFrame, threshold: float = 0.5) -> pd.DataFrame:
     """剔除缺失率超过 threshold 的列."""
+    if isinstance(threshold, bool) or not isinstance(threshold, Real) or not 0 <= threshold <= 1:
+        raise ValueError("缺失率阈值必须在 [0, 1] 内")
     dropped = report_missing(df)
     keep = dropped[dropped <= threshold].index
     removed = set(df.columns) - set(keep)
@@ -41,6 +46,8 @@ def clip_outliers_iqr(
     df: pd.DataFrame, columns: list[str] | None = None, k: float = 3.0
 ) -> pd.DataFrame:
     """IQR 截断: 数值列超出 [Q1 - k·IQR, Q3 + k·IQR] 的值截断到边界."""
+    if isinstance(k, bool) or not isinstance(k, Real) or not isfinite(k) or k < 0:
+        raise ValueError("四分位距倍数必须是非负有限数")
     df = df.copy()
     cols = df.select_dtypes(include=[np.number]).columns.tolist() if columns is None else columns
     for col in cols:
@@ -67,6 +74,9 @@ def build_model_matrix(
     df: pd.DataFrame, numeric_cols: list[str], categorical_cols: list[str]
 ) -> pd.DataFrame:
     """构造模型输入矩阵: 数值列中位数填充, 类别列 one-hot (未知类别归零)."""
+    requested = [*numeric_cols, *categorical_cols]
+    if not df.columns.is_unique or len(set(requested)) != len(requested):
+        raise ValueError("输入字段不能重名或在数值列和类别列之间重复")
     numeric = df[numeric_cols].copy()
     if not numeric.empty:
         imputed = SimpleImputer(strategy="median", keep_empty_features=True).fit_transform(numeric)

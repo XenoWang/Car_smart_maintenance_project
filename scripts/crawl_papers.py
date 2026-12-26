@@ -388,12 +388,6 @@ def main(argv: list[str] | None = None) -> int:
                         merge(records, item, name, source, score)
                         hits += 1
                 info.update(received=len(found), matched=hits)
-                if args.arxiv_ids:
-                    returned = {p["arxiv_id"] for p in records}
-                    returned.update(arxiv_base(p["arxiv_id"]) for p in records)
-                    for identifier in args.arxiv_ids:
-                        if identifier not in returned:
-                            report["errors"].append(f"未收录 {identifier}，请检查年份或编号")
                 print(f"{source}/{name}: {hits}/{len(found)}", flush=True)
             except (
                 OSError,
@@ -411,6 +405,18 @@ def main(argv: list[str] | None = None) -> int:
                 print(report["errors"][-1], flush=True)
     report["unique_matches"] = len(records)
     report["papers"] = select(records, list(report["topics"]), args.limit)
+    if args.arxiv_ids and not report["errors"]:
+        # 定向请求以最终交付的版本为准，查询匹配后仍可能被输出上限截掉。
+        returned = {p["arxiv_id"] for p in report["papers"]}
+        returned.update(arxiv_base(p["arxiv_id"]) for p in report["papers"])
+        for identifier in dict.fromkeys(args.arxiv_ids):
+            if identifier not in returned:
+                report["errors"].append(f"未收录 {identifier}，请检查年份、编号或输出上限")
+    if args.reading_list is not None and len(report["papers"]) < len(records):
+        published = {p["key"] for p in report["papers"]}
+        for record in records:
+            if record["key"] not in published:
+                report["errors"].append(f"未收录 {record['key']}，请检查输出上限")
     for item in report["papers"]:
         identifier = item["arxiv_id"] or item.get("key", "")
         print(item["year"], item["title"], item["doi"] or identifier, flush=True)

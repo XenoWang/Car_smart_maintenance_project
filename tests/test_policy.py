@@ -15,6 +15,14 @@ from smart_maintenance.recommend.policy import (
 POLICY = PolicyConfig()
 
 
+def test_demo_rejects_ambiguous_module_or_safety_switch() -> None:
+    with pytest.raises(ValueError, match="模块名"):
+        recommend(ModuleSchedule("  ", 1000, 12), 0.8, POLICY, 0, 0)
+    for bad in ("false", None, 0):
+        with pytest.raises(ValueError, match="布尔"):
+            adjustment_factor(0.5, 0.9, 0.5, safety_floor=bad)
+
+
 def test_gentle_driver_extends_interval() -> None:
     """温和驾驶 (0.9 > 平均 0.5) 应延长周期."""
     assert adjustment_factor(0.5, 0.9, 0.5) > 1.0

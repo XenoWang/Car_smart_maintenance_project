@@ -90,6 +90,8 @@ def adjustment_factor(
     Returns:
         调节系数, 乘在基准周期上.
     """
+    if not isinstance(safety_floor, bool):
+        raise ValueError("安全件周期限制必须是布尔值")
     if not _finite(score) or not 0.0 <= score <= 1.0:
         raise ValueError(f"score 必须在 [0,1] 内, 收到 {score}")
     if not _finite(population_mean) or not 0.0 <= population_mean <= 1.0:
@@ -124,6 +126,8 @@ def recommend(
     Returns:
         推荐结果, ``due=True`` 表示到达保养点, ``due_reason`` 说明触发条件.
     """
+    if not isinstance(schedule.module, str) or not schedule.module.strip():
+        raise ValueError("保养模块名必须是非空字符串")
     if not all(_finite(v) and v >= 0 for v in (km_since_service, months_since_service)):
         raise ValueError("距上次保养的里程和月数必须是非负有限数")
     if not all(

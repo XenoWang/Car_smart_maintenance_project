@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -164,16 +165,28 @@ def load_cmapss(dir_path: str | Path, subset: str = "FD001") -> dict[str, pd.Dat
     train = read_matrix("train", cols)
     test = read_matrix("test", cols)
     rul = read_matrix("RUL", ["rul"])
+    for name, frame in (("train", train), ("test", test)):
+        keys = frame[["unit", "cycle"]].to_numpy(dtype=float)
+        if (keys < 0).any() or (keys != np.floor(keys)).any():
+            raise ValueError(f"C-MAPSS {name} 机组编号与周期必须是非负整数")
+        if (frame.groupby("unit", sort=False)["cycle"].diff() <= 0).any():
+            raise ValueError(f"C-MAPSS {name} 同一机组的周期必须严格递增")
     if len(rul) != test["unit"].nunique():
         raise ValueError("C-MAPSS 剩余寿命行数与测试机组数不匹配")
     if (rul["rul"] < 0).any():
         raise ValueError("C-MAPSS 剩余寿命不能为负")
+    if (rul["rul"] % 1 != 0).any():
+        raise ValueError("C-MAPSS 剩余寿命必须是整数周期")
     return {"train": train, "test": test, "rul": rul}
 
 
 def load_ved_dynamic(dynamic_dir: str | Path, weeks: int | None = None) -> pd.DataFrame:
     """拼接 VED 解压后的周级 CSV (weeks 限制读取周数, 便于快速验证)."""
-    files = sorted(Path(dynamic_dir).glob("VED_*_week.csv"))
+    def week_order(path: Path) -> tuple[bool, int, str]:
+        matched = re.fullmatch(r"VED_(\d+)_week\.csv", path.name)
+        return matched is None, int(matched[1]) if matched else 0, path.name
+
+    files = sorted(Path(dynamic_dir).glob("VED_*_week.csv"), key=week_order)
     if weeks is not None:
         if isinstance(weeks, bool) or not isinstance(weeks, int) or weeks < 1:
             raise ValueError("读取周数必须为正整数")

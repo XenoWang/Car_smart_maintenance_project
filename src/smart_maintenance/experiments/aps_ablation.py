@@ -19,7 +19,13 @@ from smart_maintenance.data.aps_features import HISTOGRAM_GROUPS, histogram_feat
 from smart_maintenance.data.loaders import load_aps_table
 from smart_maintenance.data.preprocessing import binarize_target
 from smart_maintenance.evaluate.metrics import find_cost_optimal_threshold
-from smart_maintenance.experiments.aps_report import VARIANTS, scores, summarize, write_report
+from smart_maintenance.experiments.aps_report import (
+    VARIANTS,
+    FoldRecords,
+    scores,
+    summarize,
+    write_report,
+)
 from smart_maintenance.experiments.aps_store import (
     REPORT_FILES,
     digest_file,
@@ -168,11 +174,8 @@ def _prepare(
 def _feature_record(features: BaselineFeatures) -> dict[str, Any]:
     generated = [f"numeric__{name}" for name in features.derived_columns_]
     if features.add_indicator:
-        generated = [
-            name
-            for name in features.encoded_columns_
-            if name.startswith("numeric__missingindicator_")
-        ]
+        # APS 的数值列均在前，SimpleImputer 只在末尾附加训练时实际生成的标记。
+        generated = features.encoded_columns_[len(features.retained_columns_) :]
     return {
         "required_raw": features.input_columns_.tolist(),
         "retained_before_encoding": features.retained_columns_.tolist(),
@@ -293,7 +296,7 @@ def _fit(
 def _predictions(
     model: ClassificationBaseline, frame: pd.DataFrame, labels: pd.Series, fold: int
 ) -> pd.DataFrame:
-    probabilities = model.predict_proba(frame)["pos"]
+    probabilities, predictions = model.predict_with_probability(frame)
     if not probabilities.index.equals(labels.index):
         raise ValueError("外层样本与预测行号不匹配")
     return pd.DataFrame(
@@ -303,7 +306,7 @@ def _predictions(
             "label": labels.to_numpy(),
             "probability": probabilities.to_numpy(),
             "threshold": model.threshold,
-            "prediction": model.predict(frame).to_numpy(),
+            "prediction": predictions.to_numpy(),
             "missing_fraction": frame.isna().mean(axis=1).to_numpy(),
         }
     )
@@ -340,9 +343,6 @@ def _run_fold(
     finally:
         if own_trace:
             tracemalloc.stop()
-
-
-FoldRecords = dict[tuple[str, int], tuple[pd.DataFrame, dict[str, Any]]]
 
 
 def _fold_records(
@@ -485,7 +485,7 @@ def compare(cfg: DictConfig, resume: Path | None = None) -> Path:
         if complete:
             _verified_summary(cfg, run, records)
         else:
-            write_report(run, _aggregate(cfg, records))
+            write_report(run, _aggregate(cfg, records), records)
             seal(run, key, REPORT_FILES)
     return run
 

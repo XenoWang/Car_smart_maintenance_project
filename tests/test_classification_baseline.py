@@ -64,6 +64,34 @@ def test_saved_raw_decision_uses_inclusive_threshold(tmp_path: Path) -> None:
         assert model.predict(X).tolist() == [1] * 4
 
 
+def test_single_inference_returns_the_decision_for_the_saved_probability(monkeypatch) -> None:
+    data = pd.DataFrame({"x": [1, 2, 3, 4]}, index=[4, 7, 1, 3])
+    prior = Pipeline([("prior", DummyClassifier(strategy="prior"))]).fit(data, [0, 0, 0, 1])
+    bundle = ClassificationBaseline(prior, 0.25)
+    original = prior.predict_proba
+    calls = []
+
+    def predict_once(frame):
+        calls.append(frame.index.tolist())
+        return original(frame)
+
+    monkeypatch.setattr(prior, "predict_proba", predict_once)
+    probability, decisions = bundle.predict_with_probability(data)
+    assert calls == [[4, 7, 1, 3]]
+    assert probability.tolist() == [0.25] * 4
+    assert decisions.to_dict() == {4: 1, 7: 1, 1: 1, 3: 1}
+    bundle.threshold = 0
+    assert bundle.predict(data).tolist() == [1] * 4
+    bundle.threshold = 1
+    assert bundle.predict(data).tolist() == [0] * 4
+    bundle.threshold = np.float32(0.25)
+    assert bundle.predict(data).tolist() == [1] * 4
+    for invalid in [float("nan"), float("inf"), -0.1, 1.1, True, "0.25", 10**400]:
+        bundle.threshold = invalid
+        with pytest.raises(ValueError, match="阈值"):
+            bundle.predict(data)
+
+
 def test_aps_folds_official_rows_and_cost(tmp_path: Path, monkeypatch) -> None:
     cfg = load_config(["data=scania_aps", "model.n_estimators=5", "model.n_jobs=1"])
     cfg.paths.artifacts_dir = str(tmp_path)

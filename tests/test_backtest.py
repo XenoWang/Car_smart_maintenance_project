@@ -83,6 +83,20 @@ def test_same_breakdown_can_change_penalty_without_disappearing(policy: PolicyCo
         run_backtest(events.assign(date=[pd.NaT, pd.NaT]), schedules, scores, policy)
 
 
+def test_duplicate_columns_and_unrepresentable_penalties_are_rejected(policy: PolicyConfig) -> None:
+    events = pd.DataFrame({
+        "vehicle_id": ["v", "v"], "module": "example",
+        "date": ["2026-01-01", "2026-01-02"], "odometer": [1, 2], "is_breakdown": 0,
+    })
+    schedules = (ModuleSchedule("example", 10000, 12),)
+    scores = pd.Series({"v": 0.5})
+    with pytest.raises(ValueError, match="重名"):
+        run_backtest(pd.concat([events, events[["date"]]], axis=1), schedules, scores, policy)
+    # 两次均为提前保养，单次罚分可表示，两次相加则会溢出。
+    with pytest.raises(ValueError, match="累计"):
+        run_backtest(events, schedules, scores, policy, cost_fp=1e308)
+
+
 def test_count_only_vehicles_with_known_modules(policy: PolicyConfig) -> None:
     events = pd.DataFrame(
         {

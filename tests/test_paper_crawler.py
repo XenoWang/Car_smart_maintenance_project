@@ -83,6 +83,30 @@ def test_only_requested_preprint_versions_are_published(crawler, monkeypatch) ->
     assert {p["arxiv_id"] for p in report["papers"]} == {"2101.00001v1", "2101.00001v2"}
 
 
+def test_exact_request_checks_output_after_limiting(crawler, monkeypatch) -> None:
+    xml = b"""<feed xmlns="http://www.w3.org/2005/Atom">
+    <entry><id>https://arxiv.org/abs/2101.00001v1</id><title>First</title>
+    <published>2022-01-01T00:00:00Z</published></entry>
+    <entry><id>https://arxiv.org/abs/2101.00002v2</id><title>Second</title>
+    <published>2021-01-01T00:00:00Z</published></entry></feed>"""
+    monkeypatch.setattr(crawler.Client, "get", Mock(return_value=xml))
+    assert crawler.main(["--arxiv-ids", "2101.00001", "2101.00002v2", "--limit", "1"]) == 1
+    (run,) = crawler.OUTPUT.iterdir()
+    report = json.loads((run / "papers.json").read_bytes())
+    assert report["status"] == "partial"
+    assert [p["arxiv_id"] for p in report["papers"]] == ["2101.00001v1"]
+    assert len(report["errors"]) == 1 and "2101.00002v2" in report["errors"][0]
+
+
+def test_reading_list_marks_truncation(crawler) -> None:
+    assert crawler.main(["--reading-list", "--limit", "1"]) == 1
+    (run,) = crawler.OUTPUT.iterdir()
+    report = json.loads((run / "papers.json").read_bytes())
+    assert len(report["papers"]) == 1 and report["status"] == "partial"
+    assert len(report["errors"]) == report["unique_matches"] - 1
+    assert all("上限" in message for message in report["errors"])
+
+
 def test_partial_failure_keeps_results_without_exception_details(crawler, monkeypatch) -> None:
     get = Mock(side_effect=[metadata("Scania APS failure"), OSError("fixture-private-data")])
     monkeypatch.setattr(crawler.Client, "get", get)

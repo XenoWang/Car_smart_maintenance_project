@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from smart_maintenance.utils.io import load_artifact, save_artifact
@@ -29,6 +30,14 @@ class BaseModel(ABC):
         columns = getattr(self, "_feature_names", None)
         if columns is not None and not X.columns.equals(columns):
             raise ValueError("预测样本的特征及顺序必须与训练时一致")
+
+    @staticmethod
+    def _validate_single_target(X: pd.DataFrame, y: object) -> None:
+        """单输出模型不能把多列标签交给支持多输出的底层估计器。"""
+        BaseModel._validate_training_rows(X, y)
+        values = np.asarray(y)
+        if values.ndim != 1 or not len(values) or len(values) != len(X):
+            raise ValueError("训练目标必须是与样本等长的非空一维序列")
 
     @abstractmethod
     def fit(self, X: pd.DataFrame, y: Any, **kwargs: Any) -> BaseModel:

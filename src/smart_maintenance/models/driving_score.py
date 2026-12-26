@@ -41,17 +41,18 @@ class DrivingScoreModel(BaseModel):
             X: build_driving_features 输出的车辆级行为特征.
             y: 回归目标; 缺省时用领域规则合成的磨损指数.
         """
-        self._validate_training_rows(X, y)
         target = wear_index(X) if y is None else y
-        if not np.isfinite(target.to_numpy(dtype=float)).all() or target.max() - target.min() <= 1e-9:
+        self._validate_single_target(X, target)
+        values = np.asarray(target, dtype=float)
+        low, high = float(values.min()), float(values.max())
+        if not np.isfinite(high - low) or high - low <= 1e-9:
             raise ValueError("磨损目标必须有限且有差异，无法用常量目标评分")
         # 新样本拟合失败时，原模型必须继续使用原来的标准化参数。
         scaler = clone(self.scaler)
-        model = clone(self.model).fit(scaler.fit_transform(X), target)
+        model = clone(self.model).fit(scaler.fit_transform(X), values)
         self.scaler, self.model = scaler, model
         self._feature_names = X.columns.copy()
-        self._target_min = float(target.min())
-        self._target_max = float(target.max())
+        self._target_min, self._target_max = low, high
         return self
 
     def score(self, X: pd.DataFrame) -> pd.Series:

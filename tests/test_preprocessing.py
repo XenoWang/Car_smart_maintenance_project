@@ -35,6 +35,19 @@ def test_numeric_matrix_preserves_empty_columns_and_row_identity() -> None:
     pd.testing.assert_frame_equal(matrix, expected)
 
 
+def test_invalid_preprocessing_controls_cannot_silently_change_features() -> None:
+    data = pd.DataFrame({"signal": [1, 2, 3, 4]})
+    for bad in (True, -1, np.nan, np.inf):
+        with pytest.raises(ValueError, match="缺失率"):
+            drop_high_missing(data, bad)
+        with pytest.raises(ValueError, match="四分位距"):
+            clip_outliers_iqr(data, k=bad)
+    with pytest.raises(ValueError, match="重复"):
+        build_model_matrix(data, ["signal"], ["signal"])
+    with pytest.raises(ValueError, match="重复"):
+        build_model_matrix(data, ["signal", "signal"], [])
+
+
 def test_drop_high_missing() -> None:
     df = pd.DataFrame({"a": [1, np.nan, np.nan], "b": [1, 2, 3]})
     out = drop_high_missing(df, threshold=0.5)

@@ -110,6 +110,8 @@ def test_metrics_refuse_misaligned_sample_identity() -> None:
     with pytest.raises(ValueError, match="样本顺序"):
         classification_summary(labels, labels, reversed_rows)
     with pytest.raises(ValueError, match="样本顺序"):
+        classification_summary([0, 1], labels, reversed_rows)
+    with pytest.raises(ValueError, match="样本顺序"):
         expected_calibration_error(labels, reversed_rows)
     with pytest.raises(ValueError, match="样本顺序"):
         find_cost_optimal_threshold(labels, reversed_rows)

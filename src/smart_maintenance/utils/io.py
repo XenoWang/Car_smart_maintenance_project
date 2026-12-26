@@ -15,7 +15,14 @@ import joblib
 
 def validated_csv_header(lines: Iterable[str], *, required_label: str | None = None) -> list[str]:
     """在表格解析器推断索引前核对逻辑记录，支持带逗号或换行的引号字段。"""
-    reader = csv.reader(lines, strict=True)
+    def checked_lines() -> Iterator[str]:
+        # C 解析器可能在 NUL 处截断字段，例如把损坏的标签 1\0x 当作 1。
+        for number, line in enumerate(lines, 1):
+            if "\x00" in line:
+                raise ValueError(f"CSV 第 {number} 行包含 NUL 字符")
+            yield line
+
+    reader = csv.reader(checked_lines(), strict=True)
     try:
         header = [name.strip() for name in next((row for row in reader if row), [])]
         if not header or not all(header):

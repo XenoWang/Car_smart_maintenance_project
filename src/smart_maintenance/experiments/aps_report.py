@@ -8,12 +8,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from omegaconf import DictConfig
-from sklearn.metrics import average_precision_score
+from sklearn.metrics import average_precision_score, precision_recall_curve
 
 from smart_maintenance.evaluate.metrics import classification_summary, maintenance_cost
 from smart_maintenance.utils.io import atomic_output, save_json
 
 VARIANTS = ("A0", "A1", "A2")
+FoldRecords = dict[tuple[str, int], tuple[pd.DataFrame, dict[str, Any]]]
 
 
 def error_counts(table: pd.DataFrame) -> dict[str, int]:
@@ -23,18 +24,33 @@ def error_counts(table: pd.DataFrame) -> dict[str, int]:
     return {"rows": len(table), "fp": fp, "fn": fn, "cost": int(cost)}
 
 
+def _rates(table: pd.DataFrame, counts: dict[str, int]) -> dict[str, float | int | None]:
+    positive = int(table["label"].sum())
+    negative = len(table) - positive
+    return {
+        "positive": positive,
+        "negative": negative,
+        "fn_rate": counts["fn"] / positive if positive else None,
+        "fp_rate": counts["fp"] / negative if negative else None,
+    }
+
+
 def scores(table: pd.DataFrame, high_missing: float) -> dict[str, Any]:
     if set(table["label"]) != {0, 1} or not table["probability"].between(0, 1).all():
         raise ValueError("评估需要两个类别和有效的预测概率")
     counts = error_counts(table)
     high = table["missing_fraction"] >= high_missing
+    high_rows, low_rows = table[high], table[~high]
+    high_counts, low_counts = error_counts(high_rows), error_counts(low_rows)
     return {
         **counts,
         "cost_per_10000": counts["cost"] * 10000 / len(table),
         **classification_summary(table["label"], table["prediction"], table["probability"]),
         "average_precision": float(average_precision_score(table["label"], table["probability"])),
-        "high_missing": error_counts(table[high]),
-        "low_missing": error_counts(table[~high]),
+        "high_missing": high_counts,
+        "low_missing": low_counts,
+        "high_missing_rates": _rates(high_rows, high_counts),
+        "low_missing_rates": _rates(low_rows, low_counts),
     }
 
 
@@ -82,6 +98,10 @@ def paired_comparison(
         "cost_delta_pct": 100 * diff / reference["cost"] if reference["cost"] else None,
         "fp_delta": current["fp"] - reference["fp"],
         "fn_delta": current["fn"] - reference["fn"],
+        "corrected_fn": int(np.count_nonzero((truth == 1) & (delta == -1))),
+        "introduced_fn": int(np.count_nonzero((truth == 1) & (delta == 1))),
+        "corrected_fp": int(np.count_nonzero((truth == 0) & (delta == -1))),
+        "introduced_fp": int(np.count_nonzero((truth == 0) & (delta == 1))),
         "winning_folds": wins,
         "fold_cost_deltas": fold_delta,
         "paired_cost_interval": [low, high],
@@ -108,6 +128,7 @@ def summarize(
             "thresholds": thresholds,
             "threshold_std": float(np.std(thresholds)),
             "fold_costs": [row["metrics"]["cost"] for row in folds],
+            "fold_average_precision": [row["metrics"]["average_precision"] for row in folds],
             "mean_selected": float(np.mean([len(row["features"]["selected"]) for row in folds])),
             "added_generated": [len(row["features"]["generated"]) for row in folds],
             "added_selected": [len(row["features"]["selected_added"]) for row in folds],
@@ -141,7 +162,53 @@ def summarize(
     }
 
 
-def write_report(directory: Path, summary: dict[str, Any]) -> None:
+def _precision_recall_plot(directory: Path, records: FoldRecords, outer_folds: int) -> None:
+    """各折单独画曲线，只标出内层已确定的决策点，绝不据外层曲线重新选阈值。"""
+    from matplotlib.figure import Figure
+
+    fig = Figure(figsize=(13, 5), layout="constrained")
+    axes = fig.subplots(1, len(VARIANTS), sharey=True)
+    for name, axis in zip(VARIANTS, axes, strict=True):
+        for fold in range(1, outer_folds + 1):
+            table, info = records[name, fold]
+            metrics = info["metrics"]
+            precision, recall, _ = precision_recall_curve(table["label"], table["probability"])
+            color = f"C{(fold - 1) % 10}"
+            axis.step(
+                recall,
+                precision,
+                where="post",
+                color=color,
+                lw=1.3,
+                alpha=0.85,
+                label=f"Fold {fold}   AP {metrics['average_precision']:.3f}",
+            )
+            if table["prediction"].any():
+                axis.scatter(
+                    metrics["recall"],
+                    metrics["precision"],
+                    s=38,
+                    color=color,
+                    edgecolors="white",
+                    linewidths=0.7,
+                    zorder=4,
+                )
+        axis.set(title=name, xlabel="Recall", xlim=(-0.01, 1.01), ylim=(-0.015, 1.025))
+        axis.grid(alpha=0.2)
+        axis.legend(
+            loc="upper center", bbox_to_anchor=(0.5, -0.18), ncols=2, fontsize=8, frameon=False
+        )
+    axes[0].set_ylabel("Precision")
+    fig.suptitle("Held-out precision and recall  |  Dots mark decisions fixed on inner folds")
+    with atomic_output(directory / "precision_recall.png") as path:
+        fig.savefig(path, dpi=150)
+
+
+def _percent(rate: float | None) -> str:
+    return "无样本" if rate is None else f"{rate:.2%}"
+
+
+def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords) -> None:
     from matplotlib.figure import Figure
 
     groups = summary["groups"]
@@ -225,18 +292,47 @@ def write_report(directory: Path, summary: dict[str, Any]) -> None:
         "",
         "![每折成本和错误分解](comparison.png)",
         "",
+        "## 逐样本错误变化",
+        "",
+        "同一条样本由 A0 误判变为正确计作纠正，反向变化计作新增。两者相减可核对净变化。",
+        "",
+        "| 组别 | 纠正漏报 | 新增漏报 | 纠正误报 | 新增误报 |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for name in VARIANTS[1:]:
+        pair = groups[name]["comparison"]
+        lines.append(
+            f"| {name} | {pair['corrected_fn']} | {pair['introduced_fn']} | "
+            f"{pair['corrected_fp']} | {pair['introduced_fp']} |"
+        )
+    lines += [
+        "",
+        "## 精确率与召回率",
+        "",
+        "各曲线使用一折外层留出样本，圆点标出内层已选阈值下的结果，无预测正例时不画点。"
+        "图例为各折 AP，总表 AP 按合并后的折外概率计算。曲线只作诊断。",
+        "",
+        "![各折精确率与召回率](precision_recall.png)",
+        "",
+        "## 缺失程度与错误率",
+        "",
         f"原始缺失率达到 {summary['high_missing_fraction']:.1%} 的样本划为高缺失组。"
         "分组只用于诊断。每折配对差与不再入选的基线特征见 [详细数据](summary.json)。",
         "",
-        "| 组别 | 高缺失样本数 | 高缺失 FP / FN | 低缺失样本数 | 低缺失 FP / FN |",
-        "|---|---:|---:|---:|---:|",
+        "漏报率的分母为实际正例，误报率的分母为实际负例。",
+        "",
+        "| 组别 | 缺失程度 | 样本数 | 正例 | 漏报 | 漏报率 | 负例 | 误报 | 误报率 |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for name, group in groups.items():
-        high_group, low_group = group["high_missing"], group["low_missing"]
-        lines.append(
-            f"| {name} | {high_group['rows']} | {high_group['fp']} / {high_group['fn']} | "
-            f"{low_group['rows']} | {low_group['fp']} / {low_group['fn']} |"
-        )
+        for key, level in (("high_missing", "高"), ("low_missing", "低")):
+            counts, rates = group[key], group[f"{key}_rates"]
+            lines.append(
+                f"| {name} | {level} | {counts['rows']} | {rates['positive']} | {counts['fn']} | "
+                f"{_percent(rates['fn_rate'])} | {rates['negative']} | {counts['fp']} | "
+                f"{_percent(rates['fp_rate'])} |"
+            )
+    _precision_recall_plot(directory, records, summary["outer_folds"])
     fig = Figure(figsize=(10, 4), layout="constrained")
     left, right = fig.subplots(1, 2)
     positions = np.arange(1, summary["outer_folds"] + 1)

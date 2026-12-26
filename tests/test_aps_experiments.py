@@ -138,6 +138,35 @@ def test_four_wins_do_not_override_uncertainty() -> None:
     assert result["status"] == "inconclusive"
 
 
+def test_paired_changes_keep_new_and_corrected_errors_separate() -> None:
+    # 同一折中一次漏报被纠正，另一次新出现。两次误报被纠正，同时新增一次。
+    table = pd.DataFrame({
+        "row_id": range(5), "label": [1, 1, 0, 0, 0], "fold": [1] * 5,
+        "prediction": [0, 1, 1, 1, 0],
+    })
+    candidate = table.assign(prediction=[1, 0, 0, 0, 1])
+    options = OmegaConf.create({"min_winning_folds": 1, "bootstrap_samples": 500, "confidence": 0.95})
+    change = paired_comparison(table, candidate, options, 42)
+    assert change["corrected_fn"] == change["introduced_fn"] == 1
+    assert change["corrected_fp"] == 2 and change["introduced_fp"] == 1
+    assert change["fn_delta"] == 0 and change["cost_delta"] == -10
+
+
+def test_missing_strata_use_class_denominators() -> None:
+    table = pd.DataFrame({
+        "label": [1, 1, 0, 0, 0, 1], "prediction": [0, 1, 0, 0, 1, 1],
+        "probability": [0.1, 0.8, 0.2, 0.1, 0.7, 0.8],
+        "missing_fraction": [0.1] * 5 + [0.0],
+    })
+    result = scores(table, 0.1)
+    assert result["high_missing_rates"] == {
+        "positive": 2, "negative": 3, "fn_rate": 0.5, "fp_rate": 1 / 3,
+    }
+    assert result["low_missing_rates"]["fp_rate"] is None
+    assert result["low_missing_rates"]["fn_rate"] == 0
+    assert scores(table, 0.8)["high_missing_rates"]["fn_rate"] is None
+
+
 def test_metrics_include_both_error_types_and_normalize_by_rows() -> None:
     table = pd.DataFrame(
         {
@@ -167,6 +196,16 @@ def test_development_rejects_wrong_data_and_cost_before_fitting(cfg: DictConfig)
     assert not Path(cfg.ablation.output_dir).exists()
 
 
+def test_raw_feature_with_indicator_prefix_cannot_promote_a1() -> None:
+    # 这列完全观测，名字像标记也不能被认作额外收益来源。
+    data = pd.DataFrame({"missingindicator_speed": [0, 1, 0, 1]})
+    features = BaselineFeatures(0.5, 0, 1, add_indicator=True)
+    features.fit(data, pd.Series([0, 1, 0, 1]))
+    record = experiment._feature_record(features)
+    assert record["selected"] == ["numeric__missingindicator_speed"]
+    assert record["generated"] == [] and record["selected_added"] == []
+
+
 def test_preflight_rejects_invalid_workload_and_histogram_collision(cfg: DictConfig) -> None:
     cfg.model.n_estimators = 0
     with pytest.raises(ValueError, match="树数"):
@@ -187,6 +226,8 @@ def _check_archived_folds_before_refit(run: Path, cfg: DictConfig) -> None:
     for field, reason in (
         ("inner_cost", "内层折外概率"),
         ("metrics", "外层折指标"),
+        ("selected_added", "入选特征"),
+        ("inner_features", "内层特征"),
         ("inner_fold", "内层折外预测"),
     ):
         target = later / ("inner_oof.csv" if field == "inner_fold" else "fold.json")
@@ -200,6 +241,11 @@ def _check_archived_folds_before_refit(run: Path, cfg: DictConfig) -> None:
                 record = json.loads(original)
                 if field == "metrics":
                     record["metrics"]["cost"] = -1
+                elif field == "selected_added":
+                    # A2 所有分箱均为常数，不能把从未生成的特征当作入选列。
+                    record["features"]["selected_added"] = ["numeric__imaginary"]
+                elif field == "inner_features":
+                    record["inner_features"].pop()
                 else:
                     record["inner_cost"] = -1
                 target.write_text(json.dumps(record), encoding="utf-8")
@@ -339,11 +385,22 @@ def test_shared_nested_experiment_resume_and_official_freeze(
     assert groups["A1"]["cost"] == 0 and groups["A1"]["added_selected"] == [1] * 5
     assert groups["A1"]["added_generated"] == [1] * 5
     assert groups["A1"]["comparison"]["paired_cost_interval"] == [-600, -600]
+    assert groups["A1"]["comparison"]["corrected_fp"] == 60
+    assert groups["A1"]["comparison"]["introduced_fn"] == 0
+    assert groups["A1"]["fold_average_precision"] == [1.0] * 5
+    assert groups["A1"]["high_missing_rates"]["negative"] == 0
+    assert groups["A1"]["low_missing_rates"]["positive"] == 0
     assert groups["A2"]["added_generated"] == [77] * 5
     assert groups["A2"]["added_selected"] == [0] * 5
     assert groups["A2"]["comparison"]["status"] == "no_added_features"
     assert summary["eligible"] == ["A1"] and summary["recommended"] == "A1"
     assert (run / "comparison.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    curves = (run / "precision_recall.png").read_bytes()
+    assert curves.startswith(b"\x89PNG\r\n\x1a\n")
+    assert "precision_recall.png" in (run / "report.md").read_text(encoding="utf-8")
+    assert json.loads((run / "complete.json").read_bytes())["files"]["precision_recall.png"] == (
+        hashlib.sha256(curves).hexdigest()
+    )
     assert "A1" in (run / "report.md").read_text(encoding="utf-8")
     comparison_rows = [
         line.split("|")[1:-1]

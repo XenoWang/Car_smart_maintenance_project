@@ -14,6 +14,19 @@ Labels: TypeAlias = np.ndarray | list[int] | pd.Series
 Scores: TypeAlias = np.ndarray | list[float] | pd.Series
 
 
+def decision_threshold(value: object) -> float:
+    """训练、报告和已加载模型共用同一阈值边界，避免无效值静默判为全负。"""
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError("分类阈值必须是 [0, 1] 内的数值")
+    try:
+        threshold = float(value)
+    except OverflowError as exc:
+        raise ValueError("分类阈值超出可表示的数值范围") from exc
+    if not 0.0 <= threshold <= 1.0:
+        raise ValueError("分类阈值必须是 [0, 1] 内的数值")
+    return threshold
+
+
 def _check_pair(left: Labels, right: Labels | Scores) -> None:
     if (
         isinstance(left, pd.Series)
@@ -81,6 +94,7 @@ def classification_summary(
     _check_pair(y_true, y_pred)
     if y_score is not None:
         _check_pair(y_true, y_score)
+        _check_pair(y_pred, y_score)
     y_true = _binary(y_true)
     y_pred = _binary(y_pred, len(y_true))
     summary = {

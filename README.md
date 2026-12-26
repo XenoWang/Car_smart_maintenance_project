@@ -100,7 +100,8 @@ python -X utf8 scripts/run_aps_experiments.py reevaluate --run-dir "完整运行
 [实验配置](configs/experiments/aps_feature_ablation.yaml)继承 [APS 数据与计分](configs/data/scania_aps.yaml)、[模型](configs/model/module_weights.yaml)和[基线全局参数](configs/config.yaml)。仅实验入口读取这份附加配置。路径默认相对仓库根目录，可用 `SM_DATA_DIR` 指定数据根目录。
 
 - 固定种子 42，三组共享外层五折和每个训练部分的内层三折。组和折顺序执行，每次重新建林。拟合时树并行，推理时固定树累加顺序，以便核对序列化往返。每个外层折独立在内层折外概率上比较 0.01 至 0.99 共 99 个阈值，同分选较低者。比较共需 60 次拟合。
-- 在 `outputs/experiments/aps_feature_ablation/<运行编号>/` 查看 `report.md`、`summary.json` 和 `comparison.png`。每组每折的 `fold.json` 记录参数、特征、分数和资源使用。`inner_oof.csv` 只含该折的训练样本，`predictions.csv` 只含外层验证样本。`splits.csv` 中的行号是从 0 起的原始记录序号，内层列中的 0 表示外层留出。模型接收原始字段。
+- 在 `outputs/experiments/aps_feature_ablation/<运行编号>/` 查看 `report.md`、`summary.json`、`comparison.png` 和 `precision_recall.png`。每组每折的 `fold.json` 记录参数、特征、分数和资源使用。`inner_oof.csv` 只含该折的训练样本，`predictions.csv` 只含外层验证样本。`splits.csv` 中的行号是从 0 起的原始记录序号，内层列中的 0 表示外层留出。模型接收原始字段。
+- 阅读报告时，先看相对 A0 纠正和新增的漏报、误报，再比较不同缺失程度下的漏报率和误报率。分母分别为各层正例数和负例数，分母为零时记为无样本。精确率与召回率图每折单独绘制，圆点来自内层已选阈值。外层曲线只供诊断，不用于重新选阈值或修改晋级规则。依据见 [Fu 等的类别不平衡评估研究](https://pubmed.ncbi.nlm.nih.gov/30548291/)和 [APS 缺失值比较研究](https://www.mecs-press.org/ijitcs/ijitcs-v11-n2/v11n2-3.html)。
 - 按折恢复要求训练文件、有效配置、源码、环境版本和划分一致。先核验所有已完成折的文件摘要、内层分配、阈值、外层预测与指标，通过后才重训未完成折。不会载入旧森林。已完成文件缺失或摘要冲突时停止，保留原目录供排查。源码变化后请新建运行。只使用自己可信的本机目录。
 - 同一批外层样本按类别做 10,000 次配对重采样，报告候选减 A0 的成本差和 95% 区间。区间只反映固定外层预测的抽样波动。要求成本下降、至少四折改善、累计漏报不增加、区间上界小于零且新增特征实际入选。成本下降但漏报增加的结果单列。默认按成本、漏报数和组名依次排序，建议结果不会自动修改普通训练入口。
 - `reevaluate` 单独校验完整对照结果，全程锁定该运行目录。`--candidate A0` 只复评基线，指定合格的 A1 或 A2 时同时复评 A0 与该候选。对全部训练样本重新做三折阈值选择并拟合，所有模型冻结后才读取官方测试文件。结果单独保存至 `official/<复评编号>/official.json`。对照与复评都以各自目录的 `complete.json` 为完成标记。公开测试集曾用于历史探索，本次属于复评。
@@ -119,7 +120,7 @@ python -X utf8 scripts/crawl_papers.py --reading-list --download
 
 [检索配置](configs/paper_crawler.json)中的 `aps`、`missing`、`cost`、`fleet`、`service` 分别覆盖 APS 故障分类、缺失数据、误判代价、卡车时序和维修寿命。每次只查两库的前若干条，`--limit` 是合并后的最大输出数。每个主题的每组关键词至少匹配一个，标题限制用于排除偏题记录。自定义检索词直接发给所选公开接口，请勿输入私有信息。
 
-普通检索优先按 DOI 或 arXiv 编号去重，无法比较这些标识时才按题名合并。指定带版本的 arXiv 编号时只收该版本，未收录会在报告中说明。
+普通检索优先按 DOI 或 arXiv 编号去重，无法比较这些标识时才按题名合并。指定带版本的 arXiv 编号时只收该版本。定向编号或精选清单受输出上限截断时，报告列出未交付的条目并标为部分完成。
 
 默认不下载全文。`--download` 只获取命中的 arXiv 论文或 `--reading-list` 中明确列出的开放原文，记录 SHA-256。仅有 DOI 的普通检索记录提供出版方链接。可用 `--reading-list aps-boost --download` 单独补收一篇。精选模式不按年份过滤。论文和运行记录由 Git 忽略，检索配置只供仓库脚本使用。
 

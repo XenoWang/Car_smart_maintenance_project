@@ -41,6 +41,31 @@ def test_aps_cannot_ignore_a_missing_sensor_or_empty_table(tmp_path: Path) -> No
         load_scania_aps(train, test)
 
 
+@pytest.mark.parametrize("row", ["1\x00wrong,8", "0,9\x00bad"])
+def test_null_bytes_cannot_truncate_csv_fields(tmp_path: Path, row: str) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text(f"Need_Maintenance,sensor\n0,3\n{row}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="NUL"):
+        load_vehicle_maintenance(path)
+
+
+@pytest.mark.parametrize("part", ["train", "test"])
+@pytest.mark.parametrize("last", ["1 2", "1 1", "1 2.5", "-1 3"])
+def test_cmapss_checks_cycle_order_per_engine(tmp_path: Path, part: str, last: str) -> None:
+    def row(prefix):
+        return prefix + " 0" * 24 + "\n"
+
+    valid = row("1 2") + row("2 1") + row("1 3")
+    for prefix in ("train", "test"):
+        (tmp_path / f"{prefix}_FD001.txt").write_text(valid, encoding="ascii")
+    (tmp_path / "RUL_FD001.txt").write_text("2\n0\n", encoding="ascii")
+    assert load_cmapss(tmp_path)["test"]["cycle"].tolist() == [2, 1, 3]
+    bad = row("1 2") + row("2 1") + row(last)
+    (tmp_path / f"{part}_FD001.txt").write_text(bad, encoding="ascii")
+    with pytest.raises(ValueError, match="周期"):
+        load_cmapss(tmp_path)
+
+
 def test_cmapss_rejects_silent_column_shift_and_mismatched_rul(tmp_path: Path) -> None:
     # 机组、循环、三个工况及二十一个传感器，共 26 列。
     row = " ".join(str(i) for i in range(1, 27))
@@ -59,6 +84,15 @@ def test_cmapss_rejects_silent_column_shift_and_mismatched_rul(tmp_path: Path) -
     rul.write_text("8\n9\n", encoding="utf-8")
     with pytest.raises(ValueError, match="机组数"):
         load_cmapss(tmp_path)
+
+
+def test_ved_week_limit_is_numeric(tmp_path: Path) -> None:
+    header = "VehId,Trip,Timestamp(ms),Vehicle Speed[km/h],Engine RPM[RPM],Absolute Load[%],OAT[DegC]\n"
+    for week in [10, 2, 1]:
+        (tmp_path / f"VED_{week}_week.csv").write_text(
+            header + f"1,{week},0,0,800,30,12\n", encoding="ascii"
+        )
+    assert load_ved_dynamic(tmp_path, weeks=2)["Trip"].tolist() == [1, 2]
 
 
 def test_ved_validates_each_week_before_combining(tmp_path: Path) -> None:
@@ -128,7 +162,7 @@ def test_quoted_multiline_field_and_explicit_missing_value_are_valid(tmp_path: P
     assert pd.isna(table.at[1, "signal"])
 
 
-@pytest.mark.parametrize("value", ["invalid", "inf", "-1"])
+@pytest.mark.parametrize("value", ["invalid", "inf", "-1", "0.5"])
 def test_cmapss_invalid_remaining_lifetime(tmp_path: Path, value: str) -> None:
     for prefix in ("train", "test"):
         (tmp_path / f"{prefix}_FD001.txt").write_text("1 " * 26 + "\n", encoding="utf-8")

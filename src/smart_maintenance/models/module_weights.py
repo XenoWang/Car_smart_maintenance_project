@@ -11,6 +11,7 @@ from sklearn.base import clone
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.utils.class_weight import compute_class_weight
 
+from smart_maintenance.evaluate.metrics import decision_threshold
 from smart_maintenance.models.registry import BaseModel
 
 
@@ -50,7 +51,7 @@ class ModuleWeightModel(BaseModel):
 
     def fit(self, X: pd.DataFrame, y: pd.Series, **kwargs: object) -> ModuleWeightModel:
         """训练模型 (从零构建森林)."""
-        self._validate_training_rows(X, y)
+        self._validate_single_target(X, y)
         if set(np.unique(y)) != {0, 1}:
             raise ValueError("模块权重实验必须同时包含 0 和 1 两类标签")
         forest = clone(self.model).set_params(
@@ -72,7 +73,7 @@ class ModuleWeightModel(BaseModel):
         """
         if not hasattr(self.model, "estimators_"):
             raise RuntimeError("模型尚未训练, 无法增强训练; 请先 fit")
-        self._validate_training_rows(X, y)
+        self._validate_single_target(X, y)
         if (
             not self.model.warm_start
             or isinstance(n_estimators_add, bool)
@@ -98,7 +99,8 @@ class ModuleWeightModel(BaseModel):
         return self
 
     def predict(self, X: pd.DataFrame) -> pd.Series:
-        return (self.predict_proba(X)["pos"] >= self.threshold).astype(int).rename(None)
+        threshold = decision_threshold(self.threshold)
+        return (self.predict_proba(X)["pos"] >= threshold).astype(int).rename(None)
 
     def predict_proba(self, X: pd.DataFrame) -> pd.DataFrame:
         if not X.columns.equals(self._training_columns()):

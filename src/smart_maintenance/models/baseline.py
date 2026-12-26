@@ -15,6 +15,7 @@ from sklearn.preprocessing import OneHotEncoder
 from smart_maintenance.data.aps_features import bin_names, histogram_features
 from smart_maintenance.data.features import selected_columns
 from smart_maintenance.data.preprocessing import category_name, category_values
+from smart_maintenance.evaluate.metrics import decision_threshold
 
 
 class BaselineFeatures(TransformerMixin, BaseEstimator):
@@ -135,5 +136,11 @@ class ClassificationBaseline:
     def predict_proba(self, X: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(self.estimator.predict_proba(X), index=X.index, columns=["neg", "pos"])
 
+    def predict_with_probability(self, X: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+        """在一次推理中返回正类概率和对应的阈值决策。"""
+        threshold = decision_threshold(self.threshold)
+        positive = self.predict_proba(X)["pos"]
+        return positive, (positive >= threshold).astype(int).rename(None)
+
     def predict(self, X: pd.DataFrame) -> pd.Series:
-        return (self.predict_proba(X)["pos"] >= self.threshold).astype(int).rename(None)
+        return self.predict_with_probability(X)[1]

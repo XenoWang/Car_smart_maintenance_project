@@ -61,6 +61,8 @@ def run_backtest(
     本接口无法校验评分生成时间。不得将观察期末汇总分用于评估期初决策。
     """
     required = {"vehicle_id", "date", "module", "odometer", "is_breakdown"}
+    if not history.columns.is_unique:
+        raise ValueError("历史事件不能包含重名列")
     missing = required - set(history.columns)
     if missing:
         raise KeyError(f"history 缺少列 {missing}")
@@ -136,4 +138,6 @@ def run_backtest(
                 else:
                     result.cost_base += cost_fp
                 last_service[row.module] = (row.date, row.odometer)
+    if not isfinite(result.cost_base) or not isfinite(result.cost_policy):
+        raise ValueError("累计演示罚分超出可表示的数值范围")
     return result
