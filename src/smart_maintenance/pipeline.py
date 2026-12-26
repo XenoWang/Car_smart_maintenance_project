@@ -79,6 +79,10 @@ def check_aps_holdout(train: pd.DataFrame, test: pd.DataFrame) -> int:
     combined["class"] = np.concatenate(
         [binarize_target(train["class"]).to_numpy(), binarize_target(test["class"]).to_numpy()]
     )
+    # pandas 按浮点位模式计算摘要，-0.0 与 0.0 的位模式不同。只改拼接表，不改原始数据。
+    for column in combined.select_dtypes(include=np.floating).columns:
+        values = combined[column]
+        combined[column] = values.mask(values.eq(0).fillna(False), 0.0)
     hashes = pd.util.hash_pandas_object(combined, index=False).to_numpy()
     shared = Counter(hashes[: len(train)]) & Counter(hashes[len(train) :])
     overlap = sum(shared.values())

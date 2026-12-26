@@ -104,7 +104,10 @@ class Client:
 
 
 def _records(
-    entries: Iterable[Any], parse: Callable[[Any], Record | None], invalid: list[int] | None
+    entries: Iterable[Any],
+    parse: Callable[[Any], Record | None],
+    invalid: list[int] | None,
+    skipped: list[int] | None,
 ) -> Iterator[Record]:
     """只隔离单条元数据异常，整个响应解码失败仍由查询层处理。"""
     for position, entry in enumerate(entries, 1):
@@ -117,34 +120,55 @@ def _records(
             continue
         if record is not None:
             yield record
+        elif skipped is not None:
+            skipped.append(position)
+
+
+def _crossref_list(item: Record, key: str) -> list[Any]:
+    value = item.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"Invalid Crossref {key}")
+    return value
 
 
 def _crossref_item(item: Record) -> Record | None:
-    title = clean((item.get("title") or [""])[0] or "")
+    titles = _crossref_list(item, "title")
+    venues = _crossref_list(item, "container-title")
+    authors = _crossref_list(item, "author")
+    issued = item.get("issued")
+    if issued is not None and not isinstance(issued, dict):
+        raise ValueError("Invalid Crossref issued")
+    dates = _crossref_list(issued or {}, "date-parts")
+    if dates and not isinstance(dates[0], list):
+        raise ValueError("Invalid Crossref date-parts")
+    if any(not isinstance(author, dict) for author in authors):
+        raise ValueError("Invalid Crossref author")
+    title = clean(titles[0]) if titles and titles[0] is not None else ""
     doi = (item.get("DOI") or "").strip().lower()
-    dates = (item.get("issued") or {}).get("date-parts") or [[]]
-    if not title or not doi.startswith("10.") or not dates[0] or not dates[0][0]:
+    if not title or not doi.startswith("10.") or not dates or not dates[0] or not dates[0][0]:
         return None
     return {
         "title": title,
         "year": int(dates[0][0]),
         "authors": [
-            clean(a.get("name") or f"{a.get('given', '')} {a.get('family', '')}")
-            for a in item.get("author") or []
-            if isinstance(a, dict)
+            clean(a.get("name") or f"{a.get('given', '')} {a.get('family', '')}") for a in authors
         ],
-        "venue": clean((item.get("container-title") or [""])[0] or ""),
+        "venue": clean(venues[0]) if venues and venues[0] is not None else "",
         "doi": doi,
         "abstract": clean(item.get("abstract") or ""),
         "arxiv_id": "",
     }
 
 
-def crossref(data: bytes, *, invalid: list[int] | None = None) -> Iterator[Record]:
+def crossref(
+    data: bytes, *, invalid: list[int] | None = None, skipped: list[int] | None = None
+) -> Iterator[Record]:
     entries = json.loads(data)["message"]["items"]
     if not isinstance(entries, list):
         raise ValueError("Invalid Crossref response")
-    yield from _records(entries, _crossref_item, invalid)
+    yield from _records(entries, _crossref_item, invalid, skipped)
 
 
 def _arxiv_item(entry: ET.Element) -> Record:
@@ -162,13 +186,15 @@ def _arxiv_item(entry: ET.Element) -> Record:
     }
 
 
-def arxiv(data: bytes, *, invalid: list[int] | None = None) -> Iterator[Record]:
+def arxiv(
+    data: bytes, *, invalid: list[int] | None = None, skipped: list[int] | None = None
+) -> Iterator[Record]:
     if b"<!DOCTYPE" in data.upper():
         raise ValueError("Unexpected document type")
     root = ET.fromstring(data)
     if root.tag != ATOM + "feed":
         raise ValueError("Invalid Atom feed")
-    yield from _records(root.findall(ATOM + "entry"), _arxiv_item, invalid)
+    yield from _records(root.findall(ATOM + "entry"), _arxiv_item, invalid, skipped)
 
 
 def search_url(source: str, query: str, since: int, count: int) -> str:
@@ -222,17 +248,39 @@ def same_work(existing: Record, item: Record, *, exact_version: bool) -> bool:
     return normalized(existing["title"]) == normalized(item["title"])
 
 
+def _find_match(records: list[Record], item: Record, *, exact_version: bool) -> Record | None:
+    """先在全部候选中核对稳定标识。题名相同但有歧义时保留独立记录。"""
+    if exact_version:
+        return next((r for r in records if same_work(r, item, exact_version=True)), None)
+    if item["doi"]:
+        published = next((r for r in records if r["doi"] == item["doi"]), None)
+        if published is not None:
+            return published
+    if item["arxiv_id"]:
+        base = arxiv_base(item["arxiv_id"])
+        for record in records:
+            if arxiv_base(record["arxiv_id"]) == base and same_work(
+                record, item, exact_version=False
+            ):
+                return record
+    title = normalized(item["title"])
+    if not title:
+        return None
+    candidates = [r for r in records if normalized(r["title"]) == title]
+    if len(candidates) == 1 and same_work(candidates[0], item, exact_version=False):
+        return candidates[0]
+    return None
+
+
 def merge(records: list[Record], item: Record, topic: str, source: str, score: int) -> None:
     """Prefer published metadata and preserve the preprint link when a work overlaps."""
-    for record in records:
-        if not same_work(record, item, exact_version=topic == "selected"):
-            continue
+    record = _find_match(records, item, exact_version=topic == "selected")
+    if record is not None:
         if source == "crossref" and "crossref" not in record["sources"]:
             for field in ("title", "year", "venue", "authors", "doi"):
                 record[field] = item[field]
         record["arxiv_id"] = record["arxiv_id"] or item["arxiv_id"]
         record["doi"] = record["doi"] or item["doi"]
-        break
     else:
         record = {k: v for k, v in item.items() if k != "abstract"}
         record.update(topics={}, sources=[])
@@ -297,6 +345,8 @@ def publish(run: Path, report: Record) -> None:
         lines += ["", "## 检索记录", ""]
     for lookup in report["queries"]:
         counts = lookup.get("error") or f"命中 {lookup['matched']} / 返回 {lookup['received']}"
+        if lookup.get("skipped"):
+            counts += f" / 缺少必需字段跳过 {lookup['skipped']} 条"
         lines.append(f"- {lookup['topic']} · [{lookup['source']}]({lookup['url']}) · {counts}")
     for error in report["errors"]:
         lines.append(f"\n- 检索或下载未完成 · {error}")
@@ -397,7 +447,9 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 parse = crossref if source == "crossref" else arxiv
                 invalid: list[int] = []
-                found = list(parse(client.get(url), invalid=invalid))
+                skipped: list[int] = []
+                found = list(parse(client.get(url), invalid=invalid, skipped=skipped))
+                info.update(received=len(found) + len(invalid) + len(skipped), skipped=len(skipped))
                 if invalid:
                     info["invalid"] = len(invalid)
                     if not found:
@@ -414,7 +466,7 @@ def main(argv: list[str] | None = None) -> int:
                     if score and args.since <= item["year"] <= now.year and item["title"]:
                         merge(records, item, name, source, score)
                         hits += 1
-                info.update(received=len(found) + len(invalid), matched=hits)
+                info["matched"] = hits
                 print(f"{source}/{name}: {hits}/{info['received']}", flush=True)
             except (
                 OSError,
@@ -432,7 +484,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(report["errors"][-1], flush=True)
     report["unique_matches"] = len(records)
     report["papers"] = select(records, list(report["topics"]), args.limit)
-    if args.arxiv_ids and any("received" in q for q in report["queries"]):
+    has_response = any("matched" in q for q in report["queries"])
+    if args.arxiv_ids and has_response:
         # 定向请求以最终交付的版本为准，查询匹配后仍可能被输出上限截掉。
         returned = {p["arxiv_id"] for p in report["papers"]}
         returned.update(arxiv_base(p["arxiv_id"]) for p in report["papers"])
@@ -470,9 +523,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(report["errors"][-1], flush=True)
     report["status"] = "partial" if report["errors"] else "complete"
     if not report["papers"]:
-        report["status"] = (
-            "no_matches" if any("received" in q for q in report["queries"]) else "failed"
-        )
+        report["status"] = "no_matches" if has_response else "failed"
     publish(run, report)
     print(f"{report['status']}: {run / 'index.md'}")
     return 2 if not report["papers"] else int(bool(report["errors"]))

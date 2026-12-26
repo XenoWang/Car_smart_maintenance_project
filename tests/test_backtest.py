@@ -83,6 +83,34 @@ def test_same_breakdown_can_change_penalty_without_disappearing(policy: PolicyCo
         run_backtest(events.assign(date=[pd.NaT, pd.NaT]), schedules, scores, policy)
 
 
+def test_odometer_accepts_numeric_text_without_coercing_time_or_complex_values(
+    policy: PolicyConfig,
+) -> None:
+    events = pd.DataFrame(
+        {
+            "vehicle_id": "v",
+            "module": "example",
+            "date": ["2026-01-01", "2026-01-02"],
+            "odometer": ["500.5", "10500.5"],
+            "is_breakdown": [0, 1],
+        }
+    )
+    schedules = (ModuleSchedule("example", 10000, 12),)
+    scores = pd.Series({"v": 0.5})
+    # 评分等于总体均值，首次保养罚 10，故障恰在里程边界，另罚 500。
+    result = run_backtest(events, schedules, scores, policy)
+    assert result.cost_base == result.cost_policy == 510
+    assert result.n_breakdowns_base == result.n_breakdowns_policy == 1
+    for invalid in (
+        pd.date_range("2026-01-01", periods=2),
+        pd.to_timedelta([500, 10500], unit="ns"),
+        [500 + 2j, 10500 + 3j],
+        pd.Series([500, pd.Timestamp("2026-01-02")], dtype=object),
+    ):
+        with pytest.raises(ValueError, match="里程表读数"):
+            run_backtest(events.assign(odometer=invalid), schedules, scores, policy)
+
+
 def test_duplicate_columns_and_unrepresentable_penalties_are_rejected(policy: PolicyConfig) -> None:
     events = pd.DataFrame({
         "vehicle_id": ["v", "v"], "module": "example",

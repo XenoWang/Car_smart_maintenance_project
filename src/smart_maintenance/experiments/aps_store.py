@@ -83,7 +83,7 @@ def identity(cfg: DictConfig, train_hash: str, splits: pd.DataFrame) -> dict[str
         for name in ("data", "model", "features", "evaluate", "ablation")
     }
     return {
-        "protocol": "aps-nested-v1",
+        "protocol": "aps-boost-v1" if cfg.ablation.boost else "aps-nested-v1",
         "seed": cfg.seed,
         "config": config,
         "train_sha256": train_hash,
@@ -94,6 +94,7 @@ def identity(cfg: DictConfig, train_hash: str, splits: pd.DataFrame) -> dict[str
         "versions": {
             "python": platform.python_version(),
             "system": platform.system(),
+            **({"xgboost": version("xgboost")} if cfg.ablation.boost else {}),
             **{
                 name: version(name)
                 for name in (
@@ -149,7 +150,12 @@ def verify(directory: Path, key: str, files: tuple[str, ...]) -> None:
 
 
 def _check_features(
-    record: dict[str, Any], variant: str, missing: pd.DataFrame, training: pd.Series
+    record: dict[str, Any],
+    variant: str,
+    missing: pd.DataFrame,
+    training: pd.Series,
+    missing_threshold: float,
+    derived_missing: pd.DataFrame | None,
 ) -> None:
     """晋级依赖实际入选的新增列，不能直接信任归档中的入选数量。"""
     selected = record["selected"]
@@ -157,6 +163,13 @@ def _check_features(
     kept = record["retained_before_encoding"]
     histograms = HISTOGRAM_GROUPS if variant in ("A2", "A3") else ()
     derived = [name for group in histograms for name in derived_names(group)]
+    rates = missing.loc[training].mean()
+    if derived:
+        if derived_missing is None:
+            raise ValueError("缺少直方图缺失掩码")
+        rates = pd.concat([rates, derived_missing.loc[training, derived].mean()])
+    if kept != rates.index[(rates <= missing_threshold) & (rates < 1)].tolist():
+        raise ValueError("保留列与训练折的缺失率筛选不一致")
     bins = {name for group in histograms for name in bin_names(group)}
     raw = [name for name in kept if name not in derived]
     required = set(raw) | bins
@@ -169,8 +182,7 @@ def _check_features(
     expected = [f"numeric__{name}" for name in derived]
     possible = {f"numeric__{name}" for name in kept}
     if variant in ("A1", "A3"):
-        observed_missing = missing.loc[training, raw].any()
-        indicators = [f"numeric__missingindicator_{name}" for name in raw if observed_missing[name]]
+        indicators = [f"numeric__missingindicator_{name}" for name in raw if rates[name] > 0]
         expected.extend(indicators)
         possible.update(indicators)
     if generated != expected:
@@ -197,6 +209,9 @@ def read_fold(
     high_missing: float,
     *,
     raw_missing: pd.DataFrame,
+    missing_threshold: float,
+    derived_missing: pd.DataFrame | None,
+    boost_device: str | None,
     fresh: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """对照原始行号和内层折外概率核验记录，不反序列化历史森林。"""
@@ -211,9 +226,27 @@ def read_fold(
         raise ValueError("折记录的组别或折号不匹配")
     if len(info["inner_features"]) != membership[train].nunique():
         raise ValueError("内层特征记录与折数不一致")
-    _check_features(info["features"], variant, raw_missing, train)
+    if variant in ("B0", "B1"):
+        devices = [info["fit_device"], *info["inner_fit_devices"]]
+        if (
+            info["native_missing"] is not (variant == "B1")
+            or "boost_fit_params" not in info
+            or len(devices) != len(info["inner_features"]) + 1
+            or any(device.split(":")[0] != boost_device for device in devices)
+        ):
+            raise ValueError("提升树训练设备或缺失处理方式不符")
+    _check_features(
+        info["features"], variant, raw_missing, train, missing_threshold, derived_missing
+    )
     for index, record in enumerate(info["inner_features"], 1):
-        _check_features(record, variant, raw_missing, train & (membership != index))
+        _check_features(
+            record,
+            variant,
+            raw_missing,
+            train & (membership != index),
+            missing_threshold,
+            derived_missing,
+        )
     if not (
         info["train_rows"] == int(train.sum())
         and info["roundtrip"] is True
@@ -243,4 +276,7 @@ def read_fold(
         raise ValueError("外层折指标与逐行预测不一致")
     if fresh:
         seal(directory, key, FOLD_FILES)
+    if boost_device is not None and variant in ("A2", "B0", "B1"):
+        # 仅在内存保留已验真的内层记录。限误报阈值不接触外层标签。
+        info["_inner_oof"] = inner
     return table, info

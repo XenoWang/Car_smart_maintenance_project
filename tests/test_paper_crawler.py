@@ -63,8 +63,93 @@ def test_same_title_different_dois_survive_null_metadata(crawler, monkeypatch) -
     monkeypatch.setattr(crawler.Client, "get", Mock(return_value=json.dumps(data).encode()))
     assert crawler.main(["--topics", "aps", "--sources", "crossref"]) == 0
     (run,) = crawler.OUTPUT.iterdir()
-    papers = json.loads((run / "papers.json").read_bytes())["papers"]
+    report = json.loads((run / "papers.json").read_bytes())
+    (query,) = report["queries"]
+    assert (query["received"], query["skipped"], query["matched"]) == (3, 1, 2)
+    assert report["status"] == "complete" and not report["errors"]
+    papers = report["papers"]
     assert {paper["doi"] for paper in papers} == {"10.1234/example0", "10.1234/example1"}
+
+
+def test_crossref_distinguishes_missing_fields_from_invalid_containers(crawler, monkeypatch) -> None:
+    data = json.loads(metadata("Scania APS failure"))
+    items = data["message"]["items"]
+    good = items[0]
+    # 两条缺项、六条类型错误、一条有效。错误条目不得被截取为单字标题或期刊名。
+    for index, fields in enumerate(
+        [
+            {"title": []},
+            {"issued": {"date-parts": [[]]}},
+            {"title": "Scania APS failure"},
+            {"container-title": "Example Journal"},
+            {"author": {"name": "A"}},
+            {"author": ["A"]},
+            {"issued": []},
+            {"issued": {"date-parts": ["2021"]}},
+        ]
+    ):
+        items.append({**good, "DOI": f"10.1234/bad{index}", **fields})
+    monkeypatch.setattr(crawler.Client, "get", Mock(return_value=json.dumps(data).encode()))
+    assert crawler.main(["--topics", "aps", "--sources", "crossref"]) == 1
+    (run,) = crawler.OUTPUT.iterdir()
+    report = json.loads((run / "papers.json").read_bytes())
+    (query,) = report["queries"]
+    assert (query["received"], query["skipped"], query["invalid"], query["matched"]) == (9, 2, 6, 1)
+    assert report["status"] == "partial" and report["errors"]
+    assert [p["doi"] for p in report["papers"]] == ["10.1234/example0"]
+    assert "缺少必需字段跳过 2 条" in (run / "index.md").read_text(encoding="utf-8")
+
+
+def _paper(title: str, doi: str = "", arxiv_id: str = "") -> dict:
+    return {
+        "title": title,
+        "doi": doi,
+        "arxiv_id": arxiv_id,
+        "authors": [],
+        "venue": "Journal" if doi else "arXiv",
+        "year": 2021,
+    }
+
+
+@pytest.mark.parametrize("identity", ["doi", "arxiv"])
+def test_stable_identity_beats_earlier_title_match(crawler, identity: str) -> None:
+    # 新版本与第一个候选同名，稳定标识只指向第二个候选。
+    papers = []
+    if identity == "doi":
+        first = _paper("Same title", arxiv_id="2101.00001v1")
+        second = _paper("Earlier title", doi="10.1234/b")
+        incoming = _paper("Same title", doi="10.1234/b")
+    else:
+        first = _paper("Same title", doi="10.1234/a")
+        second = _paper("Earlier title", arxiv_id="2101.00002v1")
+        incoming = _paper("Same title", arxiv_id="2101.00002v2")
+    for item in (first, second):
+        source = "crossref" if item["doi"] else "arxiv"
+        crawler.merge(papers, item, "aps", source, 1)
+    crawler.merge(papers, incoming, "missing", "crossref" if identity == "doi" else "arxiv", 3)
+    assert len(papers) == 2
+    by_topic = [p for p in papers if "missing" in p["topics"]]
+    (matched,) = by_topic
+    assert matched["doi"] == second["doi"]
+    if identity == "doi":
+        assert matched["arxiv_id"] == ""
+    else:
+        assert matched["arxiv_id"].startswith("2101.00002v")
+    assert matched["topics"] == {"aps": 1, "missing": 3}
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_title_fallback_requires_one_unambiguous_match(crawler, ambiguous: bool) -> None:
+    papers = []
+    crawler.merge(papers, _paper("Same title", doi="10.1234/a"), "aps", "crossref", 1)
+    if ambiguous:
+        crawler.merge(papers, _paper("Same title", doi="10.1234/b"), "aps", "crossref", 1)
+    crawler.merge(papers, _paper("Same Title", arxiv_id="2101.00001v1"), "cost", "arxiv", 2)
+    links = {(p["doi"], p["arxiv_id"]) for p in papers}
+    if ambiguous:
+        assert links == {("10.1234/a", ""), ("10.1234/b", ""), ("", "2101.00001v1")}
+    else:
+        assert links == {("10.1234/a", "2101.00001v1")}
 
 
 def test_only_requested_preprint_versions_are_published(crawler, monkeypatch) -> None:

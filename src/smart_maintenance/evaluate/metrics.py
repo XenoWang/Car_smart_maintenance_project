@@ -46,14 +46,20 @@ def _binary(values: Labels, size: int | None = None) -> np.ndarray:
     return labels.astype(int, copy=False)
 
 
-def as_real_values(values: object, field: str) -> np.ndarray:
-    """转换前排除会丢失虚部或被解释成底层时间刻度的值，保留原始形状。"""
+def require_real_input(values: object, field: str) -> np.ndarray:
+    """拒绝会丢失虚部或被解释成底层时间刻度的值，不改变数值类型。"""
     raw = np.asarray(values)
     invalid = (complex, np.complexfloating, date, time, timedelta, np.datetime64, np.timedelta64)
     if raw.dtype.kind in "cMm" or (
         raw.dtype.kind == "O" and any(isinstance(value, invalid) for value in raw.flat)
     ):
         raise ValueError(f"{field}必须使用实数，不能使用复数、日期或带单位的时长")
+    return raw
+
+
+def as_real_values(values: object, field: str) -> np.ndarray:
+    """校验后转成浮点数，保留原始形状。"""
+    raw = require_real_input(values, field)
     try:
         return raw.astype(float, copy=False)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -134,15 +140,20 @@ def expected_calibration_error(
     y_score = _probabilities(y_score, len(y_true))
     if not isinstance(n_bins, (int, np.integer)) or isinstance(n_bins, bool) or n_bins < 1:
         raise ValueError("分箱数必须为正整数")
-    bins = np.linspace(0.0, 1.0, n_bins + 1)
-    indices = np.digitize(y_score, bins[1:-1])
-    ece, n = 0.0, len(y_true)
-    for i in range(n_bins):
-        mask = indices == i
-        if not mask.any():
-            continue
-        ece += mask.sum() / n * abs(float(y_true[mask].mean()) - float(y_score[mask].mean()))
-    return float(ece)
+    count = int(n_bins)  # NumPy 小整数在加一时可能溢出。
+    # 每箱的样本数乘以平均偏差，等于该箱误差之和的绝对值。
+    if count <= 65_536:
+        edges = np.linspace(0.0, 1.0, count + 1)[1:-1]
+        totals = np.bincount(np.digitize(y_score, edges), weights=y_true - y_score)
+        return float(np.abs(totals).sum() / len(y_true))
+
+    # 极细网格只记录有样本的箱。使用整数运算避免超大箱号溢出，1 归入最后一箱。
+    occupied: dict[int, float] = {}
+    for label, score in zip(y_true, y_score, strict=True):
+        numerator, denominator = float(score).as_integer_ratio()
+        index = min(count - 1, numerator * count // denominator)
+        occupied[index] = occupied.get(index, 0.0) + float(label - score)
+    return sum(abs(value) for value in occupied.values()) / len(y_true)
 
 
 def find_cost_optimal_threshold(

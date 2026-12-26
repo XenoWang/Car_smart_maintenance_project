@@ -166,6 +166,47 @@ def test_aps_batch_checks_matching_headers_before_publication(tmp_path: Path, mo
     assert opener.open.call_count == 2
 
 
+@pytest.mark.parametrize("bad_part", ["train", "test"])
+def test_aps_invalid_later_label_cannot_be_reused_or_published(
+    tmp_path: Path, monkeypatch, bad_part: str
+) -> None:
+    folder = tmp_path / "nested/data/scania-aps"
+    folder.mkdir(parents=True)
+    archive = folder / "aps_failure.zip"
+    train = folder / "aps_failure_training_set.csv"
+    test = folder / "aps_failure_test_set.csv"
+
+    def payload(last: str | None) -> bytes:
+        train_end = last if last and bad_part == "train" else "pos"
+        test_end = last if last and bad_part == "test" else "1.0"
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as package:
+            package.writestr(train.name, f"class,x\nneg,1\n{train_end},2\n")
+            package.writestr(test.name, f"x,class\n3,0.0\n4,{test_end}\n")
+        return buffer.getvalue()
+
+    # 包结构和首行均有效。缓存的未知标签和替换包中的越界标签都不能进入解压阶段。
+    old = {archive: payload("unknown"), train: b"class,x\nneg,7\n", test: b"class,x\npos,9\n"}
+    for path, content in old.items():
+        path.write_bytes(content)
+    valid = payload(None)
+    responses = [io.BytesIO(payload("2")), io.BytesIO(valid)]
+    for response in responses:
+        response.headers = {}
+    opener = Mock()
+    opener.open.side_effect = responses
+    monkeypatch.setattr(download.urllib.request, "build_opener", lambda *args: opener)
+    assert download.download_all(only=["scania-aps"]) == ["scania-aps"]
+    assert {path: path.read_bytes() for path in folder.iterdir()} == old
+    assert download.download_all(only=["scania-aps"]) == []
+    assert archive.read_bytes() == valid
+    loaded_train, loaded_test = load_scania_aps(train, test)
+    assert loaded_train["class"].tolist() == ["neg", "pos"]
+    assert loaded_test["class"].tolist() == [0.0, 1.0]
+    assert download.download_all(only=["scania-aps"]) == []
+    assert opener.open.call_count == 2
+
+
 def test_ved_checkout_without_parts_is_not_complete(tmp_path: Path) -> None:
     (tmp_path / "nested/data/VED/.git").mkdir(parents=True)
     assert download.download_all(only=["VED"]) == ["VED"]
@@ -202,6 +243,42 @@ def test_archive_destination_conflict_detected_before_replacing_files(tmp_path: 
         download.unzip_file(bundle, tmp_path)
     assert existing.read_bytes() == b"original contents"
     assert not (tmp_path / "other").exists()
+
+
+@pytest.mark.parametrize(
+    ("dataset", "file", "target"),
+    [
+        ("vehicle-maintenance-data", "vehicle_maintenance_data.csv", "Need_Maintenance"),
+        (
+            "logistics-vehicle-maintenance",
+            "logistics_dataset_with_maintenance_required.csv",
+            "Maintenance_Required",
+        ),
+    ],
+)
+@pytest.mark.parametrize("valid_rows", ["2,No\n3,YES\n", "2,0.0\n3,1.0\n"])
+def test_kaggle_checks_all_binary_labels_before_replacement(
+    tmp_path: Path, monkeypatch, dataset: str, file: str, target: str, valid_rows: str
+) -> None:
+    destination = tmp_path / "nested/data" / dataset / file
+    destination.parent.mkdir(parents=True)
+    header = f"signal,{target}\n"
+    old = (header + "1,0\n2,unknown\n").encode()
+    destination.write_bytes(old)
+    valid = (header + valid_rows).encode()
+    replacements = iter([(header + "1,0.0\n2,0.5\n").encode(), valid])
+
+    def fetch(handle, *, path, unzip):
+        (Path(path) / file).write_bytes(next(replacements))
+
+    api = SimpleNamespace(dataset_download_files=Mock(side_effect=fetch))
+    monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api))
+    assert download.download_all(only=[dataset]) == [dataset]
+    assert destination.read_bytes() == old
+    assert download.download_all(only=[dataset]) == []
+    assert destination.read_bytes() == valid
+    assert download.download_all(only=[dataset]) == []
+    assert api.dataset_download_files.call_count == 2
 
 
 def test_header_only_kaggle_cache_is_replaced(tmp_path: Path, monkeypatch) -> None:

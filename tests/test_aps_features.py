@@ -30,6 +30,14 @@ def histograms() -> pd.DataFrame:
     )
 
 
+def test_a3_does_not_drop_a_real_column_named_like_a_derived_indicator() -> None:
+    data = histograms().iloc[:4].assign(missingindicator_ag_sum=[3, 7, 2, 4])
+    combined = BaselineFeatures(0.5, 0, 1, add_indicator=True, histogram_groups=GROUPS)
+    result = combined.fit_transform(data, np.array([1, 0, 0, 1]))
+    assert result["numeric__missingindicator_ag_sum"].tolist() == [3, 7, 2, 4]
+    assert "numeric__missingindicator_ag_ratio_000" not in result
+
+
 def test_histogram_scales_shapes_and_missingness() -> None:
     raw = histograms()
     raw.loc[19, "ee_009"] = 4

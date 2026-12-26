@@ -111,6 +111,22 @@ python -X utf8 scripts/run_aps_experiments.py reevaluate --run-dir "完整运行
 - 同一批外层样本按类别做 10,000 次配对重采样，报告候选减 A0 的成本差和 95% 区间。区间只反映固定外层预测的抽样波动。要求成本下降、至少四折改善、累计漏报不增加、区间上界小于零且新增特征实际入选。成本下降但漏报增加的结果单列。默认按成本、漏报数和组名依次排序，建议结果不会自动修改普通训练入口。
 - `reevaluate` 单独校验完整对照结果，全程锁定该运行目录。`--candidate A0` 只复评基线，指定合格的 A1、A2 或 A3 时同时复评 A0 与该候选。对全部训练样本重新做三折阈值选择并拟合，所有模型冻结后才读取官方测试文件。结果单独保存至 `official/<复评编号>/official.json`。对照与复评都以各自目录的 `complete.json` 为完成标记。公开测试集曾用于历史探索，本次属于复评。
 
+## APS 梯度提升树对照
+
+开启 `--boost` 时，重跑 A0、A2 两个随机森林对照和 B0、B1 两个 XGBoost 候选，共 80 次拟合。该模式与 `--include-a3` 互斥，不接入官方复评。默认使用 CPU，显卡训练可指定 `--device cuda`。实际训练设备会写入每折记录，预测和归档读回使用 CPU。
+
+```powershell
+python -X utf8 scripts/run_aps_experiments.py preflight --boost --device cuda
+python -X utf8 scripts/run_aps_experiments.py compare --boost --device cuda
+python -X utf8 scripts/run_aps_experiments.py preflight --boost --device cuda --resume "提升树运行目录"
+python -X utf8 scripts/run_aps_experiments.py misses --reference-run "历史四组目录" --boost-run "提升树运行目录"
+```
+
+- B0 与 A0 使用相同的训练折中位数填补、筛选及平衡类别权重。B1 用完全相同的入选列，保留缺失值供树分裂处理。每次拟合只使用本训练部分的标签。报告会核对三组的内外层特征记录。
+- 主比较沿用 99 点成本网格。附加对照仅以 A2 在该折内层的误报次数为上限，候选阈值取内层不同分数和端点。先减少漏报，再减少误报，仍并列取较低阈值。分数等于阈值时判正，不能拆开同分样本。无可行阈值时明确报告。
+- 外层按 A2 的误报数和漏报数分别验收。内层达标不保证外层达标。保存的模型和逐行决策使用主比较阈值，附加阈值及各折误报上限见 `summary.json` 各提升树组的 `limited.folds`。附加结果不自动切换模型。
+- `misses` 只在两次对照都完成后读取可信归档。它核对完成摘要、训练文件身份、分折、逐行标签，以及 A0、A2 预测是否复现，再报告共同漏报的去向和新增错误。共同漏报名单不参与训练或选阈值。
+
 ## 论文检索
 
 在项目根目录运行 [crawl_papers.py](scripts/crawl_papers.py)。脚本只依赖 Python 标准库，不加载车辆数据、训练模型或安装新包。默认查询 Crossref 和 arXiv，按主题筛选、合并重复记录，生成 `outputs/papers/<运行编号>/index.md` 和 `papers.json`。每次运行创建新目录。

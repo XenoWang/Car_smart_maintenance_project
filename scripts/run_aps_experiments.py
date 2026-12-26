@@ -13,6 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Scania APS 特征对照实验")
     actions = parser.add_subparsers(dest="action", required=True)
+    misses = actions.add_parser("misses", help="只读比较历史四组共同漏报与提升树结果")
+    misses.add_argument("--reference-run", required=True, type=Path)
+    misses.add_argument("--boost-run", required=True, type=Path)
     check = actions.add_parser("preflight", help="只读核验训练数据、划分和剩余工作量")
     check.add_argument("--resume", type=Path, metavar="RUN_DIR", help="核验已有归档")
     development = actions.add_parser("compare", help="仅用训练文件比较 A0、A1、A2")
@@ -22,9 +25,24 @@ def main(argv: list[str] | None = None) -> None:
     official.add_argument("--candidate", required=True, choices=["A0", "A1", "A2", "A3"])
     for command in (check, development, official):
         command.add_argument("--include-a3", action="store_true", help="启用含 A3 的四组实验协议")
+    for command in (check, development):
+        command.add_argument(
+            "--boost", action="store_true", help="运行 A0、A2、B0、B1 梯度提升对照"
+        )
+        command.add_argument("--device", choices=("cpu", "cuda"), help="仅指定提升树拟合设备")
     args = parser.parse_args(argv)
 
     sys.path.insert(0, str(ROOT / "src"))
+    if args.action == "misses":
+        from smart_maintenance.experiments.aps_diagnostics import compare_misses
+
+        print(
+            json.dumps(
+                compare_misses(args.reference_run, args.boost_run), ensure_ascii=False, indent=2
+            )
+        )
+        return
+
     from smart_maintenance.experiments.aps_ablation import (
         compare,
         load_experiment_config,
@@ -35,6 +53,12 @@ def main(argv: list[str] | None = None) -> None:
     cfg = load_experiment_config(ROOT)
     if args.include_a3:
         cfg.ablation.include_a3 = True
+    if getattr(args, "boost", False):
+        cfg.ablation.boost = True
+    if getattr(args, "device", None):
+        if not cfg.ablation.boost:
+            parser.error("--device 仅用于 --boost")
+        cfg.ablation.boost_device = args.device
     if args.action == "preflight":
         print(json.dumps(preflight(cfg, args.resume), ensure_ascii=False, indent=2))
     elif args.action == "compare":

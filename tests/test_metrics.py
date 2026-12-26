@@ -48,6 +48,24 @@ def test_calibration_miscalibrated() -> None:
     assert expected_calibration_error(y, p) == pytest.approx(0.9)
 
 
+@pytest.mark.parametrize(
+    "count", [np.int8(127), np.uint8(255), np.uint16(65535), 65537, 2**80]
+)
+def test_calibration_handles_integer_limits_and_huge_bin_counts(count) -> None:
+    # 中间两个 0.5 同箱抵消，两侧各贡献 0.25，四条样本的加权误差为 1/8。
+    labels = [0, 1, 0, 1]
+    assert expected_calibration_error(labels, [0.25, 0.5, 0.5, 0.75], count) == 0.125
+
+
+@pytest.mark.parametrize("count", [2**16, 2**17])
+def test_calibration_bin_edges_and_closed_endpoints(count: int) -> None:
+    # 全用二进制可精确表示的数。内部边界 0.5 属于右箱，1 和左侧半箱处同箱。
+    half = 0.5 / count
+    assert expected_calibration_error([1, 0], [0.5, 0.5 + half], count) == half / 2
+    assert expected_calibration_error([1, 0], [0.0, half], count) == (1 - half) / 2
+    assert expected_calibration_error([1, 0], [1 - half, 1.0], count) == (1 - half) / 2
+
+
 def test_find_cost_optimal_threshold_separates_classes() -> None:
     """完全可分时: 最优阈值落在两类概率之间, 成本为 0."""
     y = np.array([0] * 50 + [1] * 50)

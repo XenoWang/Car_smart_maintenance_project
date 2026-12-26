@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import time
 import tracemalloc
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +13,8 @@ import numpy as np
 import pandas as pd
 from omegaconf import DictConfig, OmegaConf, open_dict
 from sklearn.model_selection import StratifiedKFold
+from sklearn.pipeline import Pipeline
+from sklearn.utils.class_weight import compute_sample_weight
 
 from smart_maintenance.config import load_config
 from smart_maintenance.data.aps_features import HISTOGRAM_GROUPS, histogram_features
@@ -60,12 +62,26 @@ def _validate_config(cfg: DictConfig) -> None:
         "class",
         "module_weights",
     ):
-        raise ValueError("只能对 APS 的 class 标签执行随机森林对照")
+        raise ValueError("只能以现有 APS 分类器和 class 标签建立对照")
     if cfg.experiment.resume or cfg.data.drop_columns:
         raise ValueError("实验必须使用原始传感器表，从零拟合森林")
     aps_threshold_grid(cfg)
     opt = cfg.ablation
     variants_for(opt)
+    if opt.boost:
+        import xgboost
+
+        if opt.boost_device not in ("cpu", "cuda") or cfg.model.class_weight != "balanced":
+            raise ValueError("提升树对照要求有效设备及平衡类别权重")
+        if opt.boost_device == "cuda" and not xgboost.build_info().get("USE_CUDA"):
+            raise RuntimeError("当前 XGBoost 未编译 CUDA 支持")
+        if type(opt.boost_depth) is not int or opt.boost_depth <= 0:
+            raise ValueError("提升树深度必须为正整数")
+        if (
+            type(opt.boost_learning_rate) not in (float, int)
+            or not 0 < opt.boost_learning_rate <= 1
+        ):
+            raise ValueError("提升树学习率必须在 (0, 1] 内")
     for key in (
         "outer_folds",
         "min_winning_folds",
@@ -205,6 +221,63 @@ def _process_peak() -> int | None:
         return None
 
 
+def _train_estimator(
+    cfg: DictConfig, variant: str, frame: pd.DataFrame, labels: pd.Series
+) -> tuple[Pipeline, dict[str, Any]]:
+    if variant not in ("B0", "B1"):
+        estimator = build_classifier(
+            cfg,
+            add_indicator=variant in ("A1", "A3"),
+            histogram_groups=tuple(cfg.ablation.histogram_groups)
+            if variant in ("A2", "A3")
+            else (),
+        )
+        estimator.fit(frame, labels)
+        forest = estimator.named_steps["forest"]
+        parameters = forest.get_params(deep=False)
+        forest.n_jobs = 1
+        return estimator, {"forest_fit_params": parameters, "fit_device": "cpu"}
+
+    from xgboost import XGBClassifier
+
+    params: dict[str, Any] = {
+        "objective": "binary:logistic",
+        "tree_method": "hist",
+        "device": cfg.ablation.boost_device,
+        "n_estimators": cfg.model.n_estimators,
+        "max_depth": cfg.ablation.boost_depth,
+        "learning_rate": cfg.ablation.boost_learning_rate,
+        "random_state": cfg.model.random_state,
+        "n_jobs": cfg.model.n_jobs,
+        "subsample": 1.0,
+        "colsample_bytree": 1.0,
+    }
+    classifier = XGBClassifier(**params)
+    features = BaselineFeatures(
+        cfg.data.missing_threshold,
+        cfg.features.min_variance,
+        cfg.features.corr_threshold,
+        native_missing=variant == "B1",
+    )
+    estimator = Pipeline([("features", features), ("boost", classifier)])
+    weights = compute_sample_weight("balanced", labels)
+    estimator.fit(frame, labels, boost__sample_weight=weights)
+    booster = classifier.get_booster()
+    actual = json.loads(booster.save_config())["learner"]["generic_param"]["device"]
+    if (
+        actual.split(":")[0] != params["device"]
+        or booster.num_boosted_rounds() != params["n_estimators"]
+    ):
+        raise RuntimeError("实际提升树拟合设备或轮数与配置不符")
+    # 训练时可以使用显卡，归档模型统一在 CPU 上推理，不要求读回主机有 CUDA。
+    classifier.set_params(device="cpu", n_jobs=1)
+    return estimator, {
+        "boost_fit_params": params,
+        "fit_device": actual,
+        "native_missing": variant == "B1",
+    }
+
+
 def _fit(
     cfg: DictConfig,
     variant: str,
@@ -220,26 +293,19 @@ def _fit(
         or not labels.index.equals(frame.index)
     ):
         raise ValueError("实验组、折划分或标签行号不匹配")
-    make_estimator = partial(
-        build_classifier,
-        cfg,
-        add_indicator=variant in ("A1", "A3"),
-        histogram_groups=tuple(cfg.ablation.histogram_groups) if variant in ("A2", "A3") else (),
-    )
     probabilities = np.full(len(frame), np.nan)
     times = []
+    devices = []
     inner_features = []
     count = cfg.evaluate.oof_folds
     if set(inner) != set(range(1, count + 1)):
         raise ValueError("内层折号不完整")
     for fold in range(1, count + 1):
         valid = inner == fold
-        estimator = make_estimator()
         start = time.perf_counter()
-        estimator.fit(frame.iloc[~valid], labels.iloc[~valid])
+        estimator, details = _train_estimator(cfg, variant, frame.iloc[~valid], labels.iloc[~valid])
         times.append(time.perf_counter() - start)
-        # 训练时树并行，概率按固定树序累加，避免临界阈值受线程调度影响。
-        estimator.named_steps["forest"].n_jobs = 1
+        devices.append(details["fit_device"])
         probabilities[valid] = estimator.predict_proba(frame.iloc[valid])[:, 1]
         inner_features.append(_feature_record(estimator.named_steps["features"]))
         del estimator
@@ -258,13 +324,9 @@ def _fit(
         ),
         directory / "inner_oof.csv",
     )
-    final = make_estimator()
     start = time.perf_counter()
-    final.fit(frame, labels)
+    final, details = _train_estimator(cfg, variant, frame, labels)
     times.append(time.perf_counter() - start)
-    forest = final.named_steps["forest"]
-    parameters = forest.get_params(deep=False)
-    forest.n_jobs = 1
     model = ClassificationBaseline(final, threshold)
     probe = frame.loc[labels.groupby(labels, sort=False).head(32).index]
     before = model.predict_proba(probe)
@@ -285,7 +347,8 @@ def _fit(
         "train_rows": len(labels),
         "threshold": threshold,
         "inner_cost": inner_cost,
-        "forest_fit_params": parameters,
+        **details,
+        "inner_fit_devices": devices,
         "prediction_jobs": 1,
         "fit_seconds": sum(times),
         "inner_fit_seconds": times[:-1],
@@ -364,6 +427,9 @@ def _fold_records(
     grid = aps_threshold_grid(cfg)
     raw_missing = frame.isna()
     missing = raw_missing.mean(axis=1)
+    derived_missing = (
+        histogram_features(frame).isna() if "A2" in variants_for(cfg.ablation) else None
+    )
     loaded: FoldRecords = {}
     pending = []
     for name in variants_for(cfg.ablation):
@@ -382,6 +448,9 @@ def _fold_records(
                     grid,
                     cfg.ablation.high_missing_fraction,
                     raw_missing=raw_missing,
+                    missing_threshold=cfg.data.missing_threshold,
+                    derived_missing=derived_missing,
+                    boost_device=cfg.ablation.boost_device if cfg.ablation.boost else None,
                 )
             else:
                 pending.append((name, fold, directory))
@@ -401,6 +470,9 @@ def _fold_records(
                 grid,
                 cfg.ablation.high_missing_fraction,
                 raw_missing=raw_missing,
+                missing_threshold=cfg.data.missing_threshold,
+                derived_missing=derived_missing,
+                boost_device=cfg.ablation.boost_device if cfg.ablation.boost else None,
                 fresh=True,
             )
     return loaded
@@ -502,6 +574,8 @@ def compare(cfg: DictConfig, resume: Path | None = None) -> Path:
 
 def reevaluate(cfg: DictConfig, run_dir: Path, candidate: str) -> Path:
     """显式复评。核实选择并冻结所有模型和阈值后，才打开官方测试表。"""
+    if cfg.ablation.boost:
+        raise ValueError("提升树协议仅用于训练集对照，不能进入官方复评")
     run, key, frame, labels, splits = _prepare(cfg, run_dir)
     with exclusive_run(run):
         verify(run, key, REPORT_FILES)

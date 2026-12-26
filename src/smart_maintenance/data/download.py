@@ -117,6 +117,17 @@ def _data_dir() -> Path:
     return Path(os.environ.get("SM_DATA_DIR", DATA_DIR))
 
 
+def _check_binary_labels(labels: set[str]) -> None:
+    """复用分类入口，纯数值列可含 0.0、1.0 等表示，混合列按文本处理。"""
+    import pandas as pd
+
+    from smart_maintenance.data.preprocessing import binarize_target
+
+    values = pd.Series(list(labels), dtype="string")
+    numeric = pd.to_numeric(values, errors="coerce")
+    binarize_target(numeric if numeric.notna().all() else values)
+
+
 def _valid_download(path: Path, required: tuple[str, ...] = ()) -> bool:
     if not path.is_file() or not path.stat().st_size:
         return False
@@ -138,7 +149,13 @@ def _valid_download(path: Path, required: tuple[str, ...] = ()) -> bool:
                     header = next((line for line in stream if is_aps_header(line)), None)
                     if header is None:
                         return False
-                    columns = set(validated_csv_header(chain([header], stream), required_label="class"))
+                    columns = set(
+                        validated_csv_header(
+                            chain([header], stream),
+                            required_label="class",
+                            check_labels=_check_binary_labels,
+                        )
+                    )
                     if aps_columns is not None and columns != aps_columns:
                         return False
                     aps_columns = columns
@@ -239,7 +256,9 @@ def _has_kaggle_data(directory: Path, names: tuple[str, ...]) -> bool:
         )
         try:
             with (directory / names[0]).open(encoding="utf-8-sig", newline="") as stream:
-                validated_csv_header(stream, required_label=label)
+                validated_csv_header(
+                    stream, required_label=label, check_labels=_check_binary_labels
+                )
         except ValueError:
             return False
     return True

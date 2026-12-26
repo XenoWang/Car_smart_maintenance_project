@@ -11,6 +11,7 @@ from omegaconf import DictConfig
 from sklearn.metrics import average_precision_score, precision_recall_curve
 
 from smart_maintenance.evaluate.metrics import classification_summary, maintenance_cost
+from smart_maintenance.experiments.aps_budget import choose_budget_threshold
 from smart_maintenance.utils.io import atomic_output, save_json
 
 VARIANTS = ("A0", "A1", "A2")
@@ -21,6 +22,11 @@ def variants_for(options: DictConfig) -> tuple[str, ...]:
     enabled = options.get("include_a3", False)
     if not isinstance(enabled, bool):
         raise ValueError("include_a3 必须是布尔值")
+    boost = options.get("boost", False)
+    if not isinstance(boost, bool) or (enabled and boost):
+        raise ValueError("boost 必须为布尔值且不能与 include_a3 同时启用")
+    if boost:
+        return ("A0", "A2", "B0", "B1")
     return (*VARIANTS, "A3") if enabled else VARIANTS
 
 
@@ -124,6 +130,39 @@ def paired_comparison(
     }
 
 
+def _limited_comparison(
+    baseline: pd.DataFrame,
+    candidate: pd.DataFrame,
+    reference_folds: list[dict[str, Any]],
+    candidate_folds: list[dict[str, Any]],
+    options: DictConfig,
+    seed: int,
+) -> dict[str, Any]:
+    # 所有折先用内层信息固定阈值，完成后才看外层错误数。
+    choices = [
+        choose_budget_threshold(ref["_inner_oof"], trial["_inner_oof"], ref["threshold"])
+        for ref, trial in zip(reference_folds, candidate_folds, strict=True)
+    ]
+    if any(item["threshold"] is None for item in choices):
+        return {"folds": choices, "feasible": False, "within_limits": False}
+    thresholds = {fold: item["threshold"] for fold, item in enumerate(choices, 1)}
+    limited = candidate.copy()
+    limited["threshold"] = limited["fold"].map(thresholds)
+    if limited["threshold"].isna().any():
+        raise ValueError("限误报阈值缺少对应的外层折")
+    limited["prediction"] = (limited["probability"] >= limited["threshold"]).astype(int)
+    paired = paired_comparison(baseline, limited, options, seed)
+    for fold, choice in enumerate(choices, 1):
+        choice["outer"] = error_counts(limited[limited["fold"] == fold])
+    return {
+        "folds": choices,
+        "feasible": True,
+        "within_limits": paired["fp_delta"] <= 0 and paired["fn_delta"] <= 0,
+        "against_a2": paired,
+        **scores(limited, options.high_missing_fraction),
+    }
+
+
 def summarize(
     tables: dict[str, pd.DataFrame],
     results: dict[str, list[dict[str, Any]]],
@@ -177,7 +216,24 @@ def summarize(
                     sorted(set(base["features"]["selected"]) - set(trial["features"]["selected"]))
                 )
             paired["baseline_features_removed_by_fold"] = lost_columns
-            if not any(groups[name]["added_selected"]) and paired["status"] != "manual_review":
+            if name in ("B0", "B1"):
+                for base_fold, trial_fold in zip(results["A0"], folds, strict=True):
+                    if (
+                        base_fold["features"] != trial_fold["features"]
+                        or base_fold["inner_features"] != trial_fold["inner_features"]
+                    ):
+                        raise ValueError("提升树与基线的折内特征选择不一致")
+                ok = (
+                    groups[name]["fp"] <= groups["A2"]["fp"]
+                    and groups[name]["fn"] <= groups["A2"]["fn"]
+                )
+                groups[name]["within_limits"] = ok
+                if not ok and paired["status"] == "eligible":
+                    paired["status"] = "over_budget"
+                groups[name]["limited"] = _limited_comparison(
+                    tables["A2"], table, results["A2"], folds, options, seed
+                )
+            elif not any(groups[name]["added_selected"]) and paired["status"] != "manual_review":
                 paired["status"] = "no_added_features"
             groups[name]["comparison"] = paired
     eligible = [name for name in variants[1:] if groups[name]["comparison"]["status"] == "eligible"]
@@ -260,10 +316,11 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
 
     groups = summary["groups"]
     variants = tuple(groups)
+    boost = "B0" in groups
     lines = [
         "# APS 训练集嵌套交叉验证",
         "",
-        f"建议保留或复评 **{summary['recommended']}**。未读取官方测试集，未切换默认模型。",
+        f"主比较建议保留或进一步验证 **{summary['recommended']}**。未读取官方测试集，未切换默认模型。",
         f"{len(variants)} 组均完成 {summary['outer_folds']} 折，每组覆盖 {groups['A0']['rows']} 条训练样本。"
         "已核验逐行预测、阈值和折指标。完整报告须与同目录的 `complete.json` 一同使用。",
         "",
@@ -318,12 +375,50 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
             f"各折入选的原始缺失标记数为 {trial['selected_indicators']}，"
             f"直方图衍生列数为 {trial['selected_histograms']}。至少一折须同时保留两类新增特征。",
         ]
+    if boost:
+        lines += [
+            "",
+            "## 提升树与 A2 误报上限",
+            "",
+            "B0 用训练折中位数填补，B1 将相同入选列的缺失交给树处理。"
+            "主比较沿用固定成本网格。附加对照按本折 A2 的内层误报数限制候选，"
+            "在满足预算的阈值中依次最小化漏报、误报和阈值。"
+            "外层只验收，不调整模型或阈值。附加结果不参与主比较排名。",
+            "",
+            f"外层总误报不超过 {groups['A2']['fp']}，总漏报不超过 {groups['A2']['fn']} 时两项均达标。",
+            "",
+            "| 组别 | 阈值规则 | 误报 | 漏报 | 总分 | 两项达标 |",
+            "|---|---|---:|---:|---:|---|",
+        ]
+        for arm in ("B0", "B1"):
+            for rule, stats in (("原成本", groups[arm]), ("限误报", groups[arm]["limited"])):
+                if not stats.get("feasible", True):
+                    lines.append(f"| {arm} | {rule} | — | — | — | 无可行阈值 |")
+                else:
+                    mark = "是" if stats["within_limits"] else "否"
+                    lines.append(
+                        f"| {arm} | {rule} | {stats['fp']} | {stats['fn']} | {stats['cost']} | {mark} |"
+                    )
+        lines += [
+            "",
+            "| 组别 | 折 | 内层误报上限 | 内层误报 | 限误报阈值 | 外层误报 | 外层漏报 |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ]
+        for arm in ("B0", "B1"):
+            limited = groups[arm]["limited"]
+            if limited["feasible"]:
+                for fold, item in enumerate(limited["folds"], 1):
+                    lines.append(
+                        f"| {arm} | {fold} | {item['fp_budget']} | {item['inner_fp']} | "
+                        f"{item['threshold']:.7g} | {item['outer']['fp']} | {item['outer']['fn']} |"
+                    )
     lines += [
         "",
-        "## 复评条件",
+        "## 主比较条件",
         "",
         f"候选须降低总成本、在至少 {summary['min_winning_folds']} 折改善、累计漏报不增加、"
-        "配对区间上界低于零，且至少一折保留新增特征。合格候选依次按总成本、漏报数和组名升序排列。"
+        "配对区间上界低于零。特征组须保留新增特征，提升树还须满足 A2 的两项上限。"
+        "合格候选依次按总成本、漏报数和组名升序排列。"
         "没有合格候选时保留 A0。",
         "",
         f"按类别重采样 {summary['bootstrap_samples']} 次，"
@@ -333,7 +428,8 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
         "|---|---:|---:|---:|---:|---:|---|---|",
     ]
     labels = {
-        "eligible": "可复评",
+        "eligible": "符合主比较条件",
+        "over_budget": "超过 A2 误报或漏报上限",
         "inconclusive": "证据不足",
         "manual_review": "漏报增加，人工决策",
         "no_improvement": "成本未降低",

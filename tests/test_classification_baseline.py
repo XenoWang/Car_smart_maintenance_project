@@ -238,6 +238,26 @@ def test_explicit_exclusions_remove_leaking_columns_and_tolerate_absent_fields(t
     assert model.predict(pd.DataFrame({"mileage": [100, 0]})).tolist() == [1, 0]
 
 
+def test_holdout_rejects_signed_zero_copies_without_mutating_inputs() -> None:
+    train = pd.DataFrame({"class": ["neg", "pos", "neg"], "sensor": [-0.0, 0.0, 3.0]})
+    test = pd.DataFrame({"sensor": [0.0, -0.0, 3.0], "class": [0, 1, 0]})
+    original_train, original_test = train.copy(), test.copy()
+    with pytest.raises(ValueError, match="完全相同"):
+        check_aps_holdout(train, test)
+    with pytest.raises(ValueError, match="全部包含"):
+        check_aps_holdout(train, test.iloc[[1, 0]])
+    # 只有零的符号可以忽略，最小的正浮点数仍须与零区分。
+    partial = test.copy()
+    partial.loc[0, "sensor"] = np.nextafter(0.0, 1.0)
+    assert check_aps_holdout(train, partial) == 2
+    pd.testing.assert_frame_equal(train, original_train, check_exact=True)
+    pd.testing.assert_frame_equal(test, original_test, check_exact=True)
+    # 常规数值相等断言无法检测正负零改写，另查原始符号位。
+    assert np.signbit(train["sensor"]).tolist() == [True, False, False]
+    assert np.signbit(test["sensor"]).tolist() == [False, True, False]
+    assert np.signbit(partial["sensor"]).tolist() == [False, True, False]
+
+
 def test_holdout_counts_multiplicity_and_aligns_label_encodings() -> None:
     train = pd.DataFrame({"class": ["neg", "pos", "neg"], "sensor": [0, 1, 2]})
     test = pd.DataFrame({"sensor": [1.0, 0.0], "class": [1, 0]})

@@ -27,12 +27,14 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
         *,
         add_indicator: bool = False,
         histogram_groups: tuple[str, ...] = (),
+        native_missing: bool = False,
     ) -> None:
         self.missing_threshold = missing_threshold
         self.min_variance = min_variance
         self.corr_threshold = corr_threshold
         self.add_indicator = add_indicator
         self.histogram_groups = histogram_groups
+        self.native_missing = native_missing
 
     @staticmethod
     def _inputs(
@@ -71,6 +73,8 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
         numeric = X.loc[:, columns].select_dtypes(include="number").columns
         numeric_mask = columns.isin(numeric)
         categories = columns[~numeric_mask].tolist()
+        if self.native_missing and (categories or self.add_indicator or derived):
+            raise ValueError("原生缺失对照只接受原始数值字段")
         # 整数列名可能与列位置不同，用掩码选择当前训练折的列。
         encoder = ColumnTransformer(
             [
@@ -91,11 +95,16 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
             ]
         ).set_output(transform="pandas")
         encoded = encoder.fit_transform(self._inputs(X, columns, categories, escape=True))
-        if self.add_indicator and derived:
-            # A3 仅加入 A1 的原始缺失信号，零总量导致的未定义占比不额外标记。
-            encoded = encoded.drop(
-                columns=[f"numeric__missingindicator_{name}" for name in derived], errors="ignore"
-            )
+        if not encoded.columns.is_unique:
+            raise ValueError("原始字段与编码后的特征名称冲突")
+        if self.add_indicator and derived and len(numeric):
+            # 仅删除填充器实际追加的衍生标记，不能按名字误删同名原始列。
+            indicator = encoder.named_transformers_["numeric"].indicator_
+            keep = np.ones(encoded.shape[1], dtype=bool)
+            for offset, source in enumerate(indicator.features_):
+                if numeric[source] in derived:
+                    keep[len(numeric) + offset] = False
+            encoded = encoded.iloc[:, keep]
         # cross_val_predict 传入按训练折行顺序排列的数组，相关性计算按索引对齐。
         labels = pd.Series(np.asarray(y), index=X.index)
         selected = selected_columns(encoded, labels, self.corr_threshold, self.min_variance)
@@ -106,6 +115,7 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
         self.input_columns_ = raw[raw.isin(columns) | raw.isin(required_bins)]
         self.retained_columns_ = columns
         self.histogram_groups_ = self.histogram_groups
+        self.native_missing_ = self.native_missing
         self.derived_columns_ = derived
         self.encoded_columns_ = encoded.columns.tolist()
         self.category_columns_ = categories
@@ -126,6 +136,10 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
             self.category_columns_,
             getattr(self, "escape_categories_", False),
         )
+        if getattr(self, "native_missing_", False):
+            # 筛选仍基于训练折中位数矩阵。仅在选列完成后把缺失交还给树处理。
+            numeric = frame.astype(float).add_prefix("numeric__")
+            return numeric.loc[:, self.selected_columns_]
         return self.encoder_.transform(frame).loc[:, self.selected_columns_]
 
 
@@ -137,7 +151,10 @@ class ClassificationBaseline:
     threshold: float
 
     def predict_proba(self, X: pd.DataFrame) -> pd.DataFrame:
-        return pd.DataFrame(self.estimator.predict_proba(X), index=X.index, columns=["neg", "pos"])
+        # 提升树可输出 float32，先扩展到 float64 以便 CSV 往返时保留阈值边界。
+        return pd.DataFrame(
+            self.estimator.predict_proba(X), index=X.index, columns=["neg", "pos"], dtype=float
+        )
 
     def predict_with_probability(self, X: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         """在一次推理中返回正类概率和对应的阈值决策。"""

@@ -241,6 +241,7 @@ def _check_archived_folds_before_refit(run: Path, cfg: DictConfig) -> None:
         ("selected_added", "入选特征"),
         ("inner_features", "内层特征"),
         ("missing_histogram", "生成记录"),
+        ("omitted_derived", "缺失率筛选"),
         ("fake_derived", "原始输入"),
         ("inner_fold", "内层折外预测"),
     ):
@@ -262,6 +263,9 @@ def _check_archived_folds_before_refit(run: Path, cfg: DictConfig) -> None:
                     record["inner_features"].pop()
                 elif field == "missing_histogram":
                     record["inner_features"][0]["generated"].remove("numeric__ag_sum")
+                elif field == "omitted_derived":
+                    # 十个分箱始终有值，不能把原始完整的衍生列写成缺失率过滤。
+                    record["features"]["retained_before_encoding"].remove("ag_ratio_000")
                 elif field == "fake_derived":
                     features = record["features"]
                     features["required_raw"].remove("stable")

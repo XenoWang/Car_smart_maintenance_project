@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -20,7 +20,12 @@ def is_aps_header(line: str) -> bool:
     return any(name.strip() == "class" for name in next(csv.reader([line])))
 
 
-def validated_csv_header(lines: Iterable[str], *, required_label: str | None = None) -> list[str]:
+def validated_csv_header(
+    lines: Iterable[str],
+    *,
+    required_label: str | None = None,
+    check_labels: Callable[[set[str]], None] | None = None,
+) -> list[str]:
     """在表格解析器推断索引前核对逻辑记录，支持带逗号或换行的引号字段。"""
     def checked_lines() -> Iterator[str]:
         # C 解析器可能在 NUL 处截断字段，例如把损坏的标签 1\0x 当作 1。
@@ -37,6 +42,7 @@ def validated_csv_header(lines: Iterable[str], *, required_label: str | None = N
         if len(set(header)) != len(header):
             raise ValueError("数据表头包含重复字段")
         label = header.index(required_label) if required_label is not None else None
+        labels: set[str] = set()
         seen = False
         for row in reader:
             if not row:
@@ -46,11 +52,19 @@ def validated_csv_header(lines: Iterable[str], *, required_label: str | None = N
                     f"CSV 数据列数与表头不一致，第 {reader.line_num} 行应有 "
                     f"{len(header)} 列，实际 {len(row)} 列"
                 )
-            if label is not None and not row[label].strip():
-                raise ValueError(f"CSV 第 {reader.line_num} 行缺少标签")
+            if label is not None:
+                value = row[label].strip()
+                if not value:
+                    raise ValueError(f"CSV 第 {reader.line_num} 行缺少标签")
+                if check_labels is not None:
+                    labels.add(value)
             seen = True
         if label is not None and not seen:
             raise ValueError("CSV 缺少带标签的数据行")
+        if check_labels is not None:
+            if label is None:
+                raise ValueError("校验标签时必须指定标签字段")
+            check_labels(labels)
     except csv.Error as exc:
         raise ValueError(f"CSV 第 {reader.line_num} 行格式无效") from exc
     return header

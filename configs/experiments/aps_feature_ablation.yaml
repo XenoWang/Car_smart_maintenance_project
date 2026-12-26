@@ -2,6 +2,10 @@
 output_dir: outputs/experiments/aps_feature_ablation
 outer_folds: 5
 include_a3: false
+boost: false
+boost_device: cpu
+boost_depth: 6
+boost_learning_rate: 0.05
 min_winning_folds: 4
 bootstrap_samples: 10000
 confidence: 0.95

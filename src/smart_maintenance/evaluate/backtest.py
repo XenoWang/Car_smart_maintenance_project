@@ -21,6 +21,7 @@ from typing import Any, cast
 
 import pandas as pd
 
+from smart_maintenance.evaluate.metrics import require_real_input
 from smart_maintenance.recommend.policy import ModuleSchedule, PolicyConfig, recommend
 
 MONTH_DAYS = 30.44
@@ -95,6 +96,7 @@ def run_backtest(
     events["date"] = pd.to_datetime(events["date"], errors="raise")
     if events["date"].isna().any() or not events["is_breakdown"].isin([0, 1]).all():
         raise ValueError("事件日期不能为空，故障标记必须是 0 或 1")
+    require_real_input(events["odometer"], "里程表读数")
     if events["odometer"].map(lambda value: isinstance(value, bool)).any():
         raise ValueError("里程表读数不能是布尔值")
     events["odometer"] = pd.to_numeric(events["odometer"], errors="raise")
