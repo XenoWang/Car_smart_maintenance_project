@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 from omegaconf import DictConfig, OmegaConf
 
+from smart_maintenance.data.aps_features import HISTOGRAM_GROUPS, bin_names, derived_names
 from smart_maintenance.evaluate.metrics import find_cost_optimal_threshold
 from smart_maintenance.experiments.aps_report import scores
 from smart_maintenance.utils.io import atomic_output, load_json, save_json
@@ -147,25 +148,33 @@ def verify(directory: Path, key: str, files: tuple[str, ...]) -> None:
         raise ValueError(f"实验产物与完成标记不匹配: {directory.name}")
 
 
-def _check_features(record: dict[str, Any], variant: str) -> None:
+def _check_features(
+    record: dict[str, Any], variant: str, missing: pd.DataFrame, training: pd.Series
+) -> None:
     """晋级依赖实际入选的新增列，不能直接信任归档中的入选数量。"""
     selected = record["selected"]
     generated = record["generated"]
     kept = record["retained_before_encoding"]
-    original = set(record["required_raw"])
+    histograms = HISTOGRAM_GROUPS if variant in ("A2", "A3") else ()
+    derived = [name for group in histograms for name in derived_names(group)]
+    bins = {name for group in histograms for name in bin_names(group)}
+    raw = [name for name in kept if name not in derived]
+    required = set(raw) | bins
+    if (
+        not required <= set(missing.columns)
+        or record["required_raw"] != [col for col in missing.columns if col in required]
+        or len(set(kept)) != len(kept)
+    ):
+        raise ValueError("原始输入与折内保留列或必需分箱不一致")
+    expected = [f"numeric__{name}" for name in derived]
     possible = {f"numeric__{name}" for name in kept}
-    if variant == "A1":
-        indicators = {f"numeric__missingindicator_{name}" for name in kept}
-        if not set(generated) <= indicators or possible.intersection(generated):
-            raise ValueError("缺失标记与保留列不一致")
-        possible.update(generated)
-    elif variant == "A2":
-        if {f"numeric__{name}" for name in kept if name not in original} != possible.intersection(
-            generated
-        ):
-            raise ValueError("直方图衍生列与保留列不一致")
-    elif generated:
-        raise ValueError("基线不应包含新增特征")
+    if variant in ("A1", "A3"):
+        observed_missing = missing.loc[training, raw].any()
+        indicators = [f"numeric__missingindicator_{name}" for name in raw if observed_missing[name]]
+        expected.extend(indicators)
+        possible.update(indicators)
+    if generated != expected:
+        raise ValueError("生成记录与原始缺失标记或直方图衍生列不一致")
     if (
         not selected
         or len(set(selected)) != len(selected)
@@ -187,6 +196,7 @@ def read_fold(
     grid: np.ndarray,
     high_missing: float,
     *,
+    raw_missing: pd.DataFrame,
     fresh: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """对照原始行号和内层折外概率核验记录，不反序列化历史森林。"""
@@ -201,8 +211,9 @@ def read_fold(
         raise ValueError("折记录的组别或折号不匹配")
     if len(info["inner_features"]) != membership[train].nunique():
         raise ValueError("内层特征记录与折数不一致")
-    for record in [info["features"], *info["inner_features"]]:
-        _check_features(record, variant)
+    _check_features(info["features"], variant, raw_missing, train)
+    for index, record in enumerate(info["inner_features"], 1):
+        _check_features(record, variant, raw_missing, train & (membership != index))
     if not (
         info["train_rows"] == int(train.sum())
         and info["roundtrip"] is True

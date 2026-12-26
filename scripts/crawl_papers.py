@@ -10,7 +10,7 @@ import os
 import re
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
@@ -103,51 +103,72 @@ class Client:
         raise RuntimeError("No response")
 
 
-def crossref(data: bytes) -> Iterator[Record]:
-    for item in json.loads(data)["message"]["items"]:
-        if not isinstance(item, dict):
+def _records(
+    entries: Iterable[Any], parse: Callable[[Any], Record | None], invalid: list[int] | None
+) -> Iterator[Record]:
+    """只隔离单条元数据异常，整个响应解码失败仍由查询层处理。"""
+    for position, entry in enumerate(entries, 1):
+        try:
+            record = parse(entry)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+            if invalid is None:
+                raise
+            invalid.append(position)
             continue
-        title = clean((item.get("title") or [""])[0] or "")
-        doi = (item.get("DOI") or "").strip().lower()
-        dates = (item.get("issued") or {}).get("date-parts") or [[]]
-        if not title or not doi.startswith("10.") or not dates[0] or not dates[0][0]:
-            continue
-        yield {
-            "title": title,
-            "year": int(dates[0][0]),
-            "authors": [
-                clean(a.get("name") or f"{a.get('given', '')} {a.get('family', '')}")
-                for a in item.get("author") or []
-                if isinstance(a, dict)
-            ],
-            "venue": clean((item.get("container-title") or [""])[0] or ""),
-            "doi": doi,
-            "abstract": clean(item.get("abstract") or ""),
-            "arxiv_id": "",
-        }
+        if record is not None:
+            yield record
 
 
-def arxiv(data: bytes) -> Iterator[Record]:
+def _crossref_item(item: Record) -> Record | None:
+    title = clean((item.get("title") or [""])[0] or "")
+    doi = (item.get("DOI") or "").strip().lower()
+    dates = (item.get("issued") or {}).get("date-parts") or [[]]
+    if not title or not doi.startswith("10.") or not dates[0] or not dates[0][0]:
+        return None
+    return {
+        "title": title,
+        "year": int(dates[0][0]),
+        "authors": [
+            clean(a.get("name") or f"{a.get('given', '')} {a.get('family', '')}")
+            for a in item.get("author") or []
+            if isinstance(a, dict)
+        ],
+        "venue": clean((item.get("container-title") or [""])[0] or ""),
+        "doi": doi,
+        "abstract": clean(item.get("abstract") or ""),
+        "arxiv_id": "",
+    }
+
+
+def crossref(data: bytes, *, invalid: list[int] | None = None) -> Iterator[Record]:
+    entries = json.loads(data)["message"]["items"]
+    if not isinstance(entries, list):
+        raise ValueError("Invalid Crossref response")
+    yield from _records(entries, _crossref_item, invalid)
+
+
+def _arxiv_item(entry: ET.Element) -> Record:
+    identifier = entry.findtext(ATOM + "id", "").split("/abs/")[-1]
+    if not ARXIV_ID.fullmatch(identifier):
+        raise ValueError("Invalid arXiv entry")
+    return {
+        "title": clean(entry.findtext(ATOM + "title", "")),
+        "year": int(entry.findtext(ATOM + "published", "")[:4]),
+        "authors": [clean(a.text or "") for a in entry.findall(ATOM + "author/" + ATOM + "name")],
+        "venue": "arXiv",
+        "doi": entry.findtext("{http://arxiv.org/schemas/atom}doi", "").strip().lower(),
+        "abstract": clean(entry.findtext(ATOM + "summary", "")),
+        "arxiv_id": identifier,
+    }
+
+
+def arxiv(data: bytes, *, invalid: list[int] | None = None) -> Iterator[Record]:
     if b"<!DOCTYPE" in data.upper():
         raise ValueError("Unexpected document type")
     root = ET.fromstring(data)
     if root.tag != ATOM + "feed":
         raise ValueError("Invalid Atom feed")
-    for entry in root.findall(ATOM + "entry"):
-        identifier = entry.findtext(ATOM + "id", "").split("/abs/")[-1]
-        if not ARXIV_ID.fullmatch(identifier):
-            raise ValueError("Invalid arXiv entry")
-        yield {
-            "title": clean(entry.findtext(ATOM + "title", "")),
-            "year": int(entry.findtext(ATOM + "published", "")[:4]),
-            "authors": [
-                clean(a.text or "") for a in entry.findall(ATOM + "author/" + ATOM + "name")
-            ],
-            "venue": "arXiv",
-            "doi": entry.findtext("{http://arxiv.org/schemas/atom}doi", "").strip().lower(),
-            "abstract": clean(entry.findtext(ATOM + "summary", "")),
-            "arxiv_id": identifier,
-        }
+    yield from _records(root.findall(ATOM + "entry"), _arxiv_item, invalid)
 
 
 def search_url(source: str, query: str, since: int, count: int) -> str:
@@ -375,7 +396,13 @@ def main(argv: list[str] | None = None) -> int:
             report["queries"].append(info)
             try:
                 parse = crossref if source == "crossref" else arxiv
-                found = list(parse(client.get(url)))
+                invalid: list[int] = []
+                found = list(parse(client.get(url), invalid=invalid))
+                if invalid:
+                    info["invalid"] = len(invalid)
+                    if not found:
+                        raise ValueError("No valid metadata")
+                    report["errors"].append(f"{source}/{name} 跳过 {len(invalid)} 条异常记录")
                 hits = 0
                 for item in found:
                     if args.arxiv_ids and not (
@@ -387,8 +414,8 @@ def main(argv: list[str] | None = None) -> int:
                     if score and args.since <= item["year"] <= now.year and item["title"]:
                         merge(records, item, name, source, score)
                         hits += 1
-                info.update(received=len(found), matched=hits)
-                print(f"{source}/{name}: {hits}/{len(found)}", flush=True)
+                info.update(received=len(found) + len(invalid), matched=hits)
+                print(f"{source}/{name}: {hits}/{info['received']}", flush=True)
             except (
                 OSError,
                 HTTPException,
@@ -405,7 +432,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(report["errors"][-1], flush=True)
     report["unique_matches"] = len(records)
     report["papers"] = select(records, list(report["topics"]), args.limit)
-    if args.arxiv_ids and not report["errors"]:
+    if args.arxiv_ids and any("received" in q for q in report["queries"]):
         # 定向请求以最终交付的版本为准，查询匹配后仍可能被输出上限截掉。
         returned = {p["arxiv_id"] for p in report["papers"]}
         returned.update(arxiv_base(p["arxiv_id"]) for p in report["papers"])

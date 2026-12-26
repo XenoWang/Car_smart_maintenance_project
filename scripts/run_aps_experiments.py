@@ -19,7 +19,9 @@ def main(argv: list[str] | None = None) -> None:
     development.add_argument("--resume", type=Path, metavar="RUN_DIR", help="已有运行的目录")
     official = actions.add_parser("reevaluate", help="用冻结方案进行官方复评")
     official.add_argument("--run-dir", required=True, type=Path, help="完整的对照实验目录")
-    official.add_argument("--candidate", required=True, choices=["A0", "A1", "A2"])
+    official.add_argument("--candidate", required=True, choices=["A0", "A1", "A2", "A3"])
+    for command in (check, development, official):
+        command.add_argument("--include-a3", action="store_true", help="启用含 A3 的四组实验协议")
     args = parser.parse_args(argv)
 
     sys.path.insert(0, str(ROOT / "src"))
@@ -31,6 +33,8 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     cfg = load_experiment_config(ROOT)
+    if args.include_a3:
+        cfg.ablation.include_a3 = True
     if args.action == "preflight":
         print(json.dumps(preflight(cfg, args.resume), ensure_ascii=False, indent=2))
     elif args.action == "compare":

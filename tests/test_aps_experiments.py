@@ -17,7 +17,7 @@ import pytest
 from omegaconf import DictConfig, OmegaConf
 
 from smart_maintenance.experiments import aps_ablation as experiment
-from smart_maintenance.experiments.aps_report import paired_comparison, scores
+from smart_maintenance.experiments.aps_report import paired_comparison, scores, summarize
 from smart_maintenance.models.baseline import BaselineFeatures
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -140,12 +140,18 @@ def test_four_wins_do_not_override_uncertainty() -> None:
 
 def test_paired_changes_keep_new_and_corrected_errors_separate() -> None:
     # 同一折中一次漏报被纠正，另一次新出现。两次误报被纠正，同时新增一次。
-    table = pd.DataFrame({
-        "row_id": range(5), "label": [1, 1, 0, 0, 0], "fold": [1] * 5,
-        "prediction": [0, 1, 1, 1, 0],
-    })
+    table = pd.DataFrame(
+        {
+            "row_id": range(5),
+            "label": [1, 1, 0, 0, 0],
+            "fold": [1] * 5,
+            "prediction": [0, 1, 1, 1, 0],
+        }
+    )
     candidate = table.assign(prediction=[1, 0, 0, 0, 1])
-    options = OmegaConf.create({"min_winning_folds": 1, "bootstrap_samples": 500, "confidence": 0.95})
+    options = OmegaConf.create(
+        {"min_winning_folds": 1, "bootstrap_samples": 500, "confidence": 0.95}
+    )
     change = paired_comparison(table, candidate, options, 42)
     assert change["corrected_fn"] == change["introduced_fn"] == 1
     assert change["corrected_fp"] == 2 and change["introduced_fp"] == 1
@@ -153,14 +159,20 @@ def test_paired_changes_keep_new_and_corrected_errors_separate() -> None:
 
 
 def test_missing_strata_use_class_denominators() -> None:
-    table = pd.DataFrame({
-        "label": [1, 1, 0, 0, 0, 1], "prediction": [0, 1, 0, 0, 1, 1],
-        "probability": [0.1, 0.8, 0.2, 0.1, 0.7, 0.8],
-        "missing_fraction": [0.1] * 5 + [0.0],
-    })
+    table = pd.DataFrame(
+        {
+            "label": [1, 1, 0, 0, 0, 1],
+            "prediction": [0, 1, 0, 0, 1, 1],
+            "probability": [0.1, 0.8, 0.2, 0.1, 0.7, 0.8],
+            "missing_fraction": [0.1] * 5 + [0.0],
+        }
+    )
     result = scores(table, 0.1)
     assert result["high_missing_rates"] == {
-        "positive": 2, "negative": 3, "fn_rate": 0.5, "fp_rate": 1 / 3,
+        "positive": 2,
+        "negative": 3,
+        "fn_rate": 0.5,
+        "fp_rate": 1 / 3,
     }
     assert result["low_missing_rates"]["fp_rate"] is None
     assert result["low_missing_rates"]["fn_rate"] == 0
@@ -228,6 +240,8 @@ def _check_archived_folds_before_refit(run: Path, cfg: DictConfig) -> None:
         ("metrics", "外层折指标"),
         ("selected_added", "入选特征"),
         ("inner_features", "内层特征"),
+        ("missing_histogram", "生成记录"),
+        ("fake_derived", "原始输入"),
         ("inner_fold", "内层折外预测"),
     ):
         target = later / ("inner_oof.csv" if field == "inner_fold" else "fold.json")
@@ -246,6 +260,13 @@ def _check_archived_folds_before_refit(run: Path, cfg: DictConfig) -> None:
                     record["features"]["selected_added"] = ["numeric__imaginary"]
                 elif field == "inner_features":
                     record["inner_features"].pop()
+                elif field == "missing_histogram":
+                    record["inner_features"][0]["generated"].remove("numeric__ag_sum")
+                elif field == "fake_derived":
+                    features = record["features"]
+                    features["required_raw"].remove("stable")
+                    features["generated"].append("numeric__stable")
+                    features["selected_added"].append("numeric__stable")
                 else:
                     record["inner_cost"] = -1
                 target.write_text(json.dumps(record), encoding="utf-8")
@@ -264,6 +285,121 @@ def _check_archived_folds_before_refit(run: Path, cfg: DictConfig) -> None:
         finally:
             target.write_bytes(original)
             marker.write_bytes(original_marker)
+
+
+@pytest.mark.parametrize("fraction", [-0.01, 1.01, np.inf, np.nan, pd.NA])
+def test_scores_cannot_lose_unassigned_rows(fraction) -> None:
+    table = pd.DataFrame(
+        {
+            "label": [0, 1],
+            "prediction": [0, 1],
+            "probability": [0.2, 0.7],
+            "missing_fraction": pd.Series([0.1, fraction], dtype="Float64"),
+        }
+    )
+    with pytest.raises(ValueError, match="缺失率"):
+        scores(table, 0.1)
+    with pytest.raises(ValueError, match="缺失率"):
+        scores(table.assign(missing_fraction=0.2), fraction)
+
+
+def test_a3_common_misses_are_matched_by_row_and_both_families_are_required() -> None:
+    # 每折两条正例均被前三组漏报，第三条均被检出。A3 恢复一条、仍漏一条、另漏一条。
+    tables = {}
+    results = {}
+    for name in ("A0", "A1", "A2", "A3"):
+        predictions = [1, 0, 0, 0] if name == "A3" else [0, 0, 1, 1]
+        tables[name] = pd.DataFrame(
+            {
+                "row_id": range(8),
+                "label": [1, 1, 1, 0] * 2,
+                "fold": [1] * 4 + [2] * 4,
+                "prediction": predictions * 2,
+                "probability": predictions * 2,
+                "missing_fraction": 0.0,
+            }
+        )
+        extra = ["numeric__missingindicator_x", "numeric__ag_sum"] if name == "A3" else []
+        results[name] = [
+            {
+                "roundtrip": True,
+                "threshold": 0.5,
+                "fit_seconds": 1.0,
+                "peak_traced_bytes": 100,
+                "model_bytes": 100,
+                "features": {
+                    "selected": ["numeric__x", *extra],
+                    "generated": extra,
+                    "selected_added": extra,
+                },
+                "metrics": {"cost": 1000 if name == "A3" else 1010, "average_precision": 0.5},
+            }
+            for _ in range(2)
+        ]
+    options = OmegaConf.create(
+        {
+            "include_a3": True,
+            "expected_train_rows": 8,
+            "outer_folds": 2,
+            "min_winning_folds": 2,
+            "bootstrap_samples": 300,
+            "confidence": 0.95,
+            "high_missing_fraction": 0.1,
+        }
+    )
+    group = summarize(tables, results, options, 42)["groups"]["A3"]
+    assert group["common_misses"] == {"count": 4, "recovered": 2, "remaining": 2, "new_vs_all": 2}
+    assert group["selected_indicators"] == group["selected_histograms"] == [1, 1]
+    for row in results["A3"]:
+        row["features"]["selected_added"] = ["numeric__missingindicator_x"]
+    status = summarize(tables, results, options, 42)["groups"]["A3"]["comparison"]["status"]
+    assert status == "incomplete_combination"
+
+
+def test_a3_protocol_full_cli_and_incompatible_resume(cfg, monkeypatch, capsys):
+    entry = runpy.run_path(str(ROOT / "scripts/run_aps_experiments.py"))["main"]
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(experiment, "load_experiment_config", lambda root: cfg)
+    entry(["preflight", "--include-a3"])
+    check = json.loads(capsys.readouterr().out)
+    assert (check["remaining_fits"], check["remaining_trees"]) == (80, 400)
+    assert all(f["pending"] == ["A0", "A1", "A2", "A3"] for f in check["folds"])
+    assert not Path(cfg.ablation.output_dir).exists()
+    calls = []
+    original = BaselineFeatures.fit
+
+    def record_fit(self, X, y):
+        calls.append((self.add_indicator, bool(self.histogram_groups), tuple(X.index)))
+        return original(self, X, y)
+
+    monkeypatch.setattr(BaselineFeatures, "fit", record_fit)
+    entry(["compare", "--include-a3"])
+    (run,) = Path(cfg.ablation.output_dir).iterdir()
+    assert len(calls) == 80
+    for markers in (False, True):
+        for bins in (False, True):
+            memberships = [rows for m, b, rows in calls if m == markers and b == bins]
+            assert len(memberships) == 20
+            assert Counter(memberships) == Counter(rows for m, b, rows in calls if not m and not b)
+    group = json.loads((run / "summary.json").read_bytes())["groups"]["A3"]
+    # 合成表中只有 signal 的缺失标记提供信号，各分箱都为常量。
+    assert group["added_generated"] == [78] * 5
+    assert group["selected_indicators"] == [1] * 5
+    assert group["selected_histograms"] == [0] * 5
+    assert group["comparison"]["status"] == "incomplete_combination"
+    assert group["cost"] == 0
+    assert "A3 − A0" in (run / "report.md").read_text(encoding="utf-8")
+    assert experiment.preflight(cfg, run)["completed_variant_folds"] == 20
+    assert experiment.compare(cfg, run) == run and len(calls) == 80
+    with pytest.raises(ValueError, match="晋级"):
+        experiment.reevaluate(cfg, run, "A3")
+    cfg.ablation.include_a3 = False
+    with pytest.raises(ValueError, match="身份"):
+        experiment.preflight(cfg, run)
+    cfg.ablation.include_a3 = "false"
+    with pytest.raises(ValueError, match="布尔值"):
+        experiment.preflight(cfg)
+    assert not Path(cfg.data.test_path).exists()
 
 
 def test_shared_nested_experiment_resume_and_official_freeze(

@@ -13,6 +13,7 @@ from smart_maintenance.data.loaders import (
     load_scania_aps,
     load_ved_dynamic,
     load_vehicle_maintenance,
+    ved_trip_samples,
 )
 
 
@@ -84,6 +85,48 @@ def test_cmapss_rejects_silent_column_shift_and_mismatched_rul(tmp_path: Path) -
     rul.write_text("8\n9\n", encoding="utf-8")
     with pytest.raises(ValueError, match="机组数"):
         load_cmapss(tmp_path)
+
+
+@pytest.mark.parametrize("part", ["train", "test", "RUL"])
+def test_cmapss_rejects_nul_after_valid_number(tmp_path: Path, part: str) -> None:
+    # 删除损坏后缀就会得到一条完全合法的记录，不能让解析器静默截断数值。
+    for name in ("train", "test", "RUL"):
+        row = b"8" if name == "RUL" else b"1 " * 25 + b"8"
+        suffix = b"\x00bad" if name == part else b""
+        (tmp_path / f"{name}_FD001.txt").write_bytes(row + suffix + b"\n")
+    with pytest.raises(ValueError, match="NUL"):
+        load_cmapss(tmp_path)
+
+
+def test_ved_temperature_aliases_agree_or_fill_gaps_on_both_paths(tmp_path: Path) -> None:
+    frame = pd.DataFrame(
+        {
+            "VehId": 1,
+            "Trip": 1,
+            "Timestamp(ms)": [0, 200, 400, 600],
+            "Vehicle Speed[km/h]": 60,
+            "Engine RPM[RPM]": 900,
+            "Absolute Load[%]": 35,
+            "OAT[DegC]": [None, 6, -3, None],
+            "Outside Air Temperature[DegC]": [0, None, -3, None],
+        }
+    )
+    path = tmp_path / "VED_1_week.csv"
+    frame.to_csv(path, index=False)
+    weekly = load_ved_dynamic(tmp_path)
+    direct = ved_trip_samples(frame)
+    for readings in (weekly["OAT[DegC]"], direct["ambient_temp"]):
+        assert readings.iloc[:3].tolist() == [0, 6, -3]
+        assert pd.isna(readings.iloc[3])
+    assert direct["t"].tolist() == [0, 0.2, 0.4, 0.6]
+    assert pd.isna(frame.loc[0, "OAT[DegC]"])
+
+    frame.loc[2, "Outside Air Temperature[DegC]"] = 7
+    frame.to_csv(path, index=False)
+    with pytest.raises(ValueError, match="冲突"):
+        ved_trip_samples(frame)
+    with pytest.raises(ValueError, match="冲突"):
+        load_ved_dynamic(tmp_path)
 
 
 def test_ved_week_limit_is_numeric(tmp_path: Path) -> None:

@@ -200,6 +200,44 @@ def test_configured_target_is_never_a_predictor(
     assert model.predict(pd.DataFrame({"signal": [100, 0]})).tolist() == [1, 0]
 
 
+@pytest.mark.parametrize(
+    "bad_columns",
+    ["Maintenance_Cost", "", [" Maintenance_Cost"], ["Maintenance_Cost "], [""], [42], None],
+)
+def test_drop_columns_invalid_configuration_precedes_input_access(
+    tmp_path: Path, bad_columns
+) -> None:
+    cfg = load_config(["data=logistics"])
+    cfg.data.drop_columns = bad_columns
+    cfg.data.path = str(tmp_path / "missing.csv")
+    cfg.paths.artifacts_dir = str(tmp_path / "output")
+    with pytest.raises(ValueError, match="drop_columns"):
+        run(cfg)
+    assert not (tmp_path / "output").exists()
+
+
+def test_explicit_exclusions_remove_leaking_columns_and_tolerate_absent_fields(tmp_path: Path) -> None:
+    cfg = load_config(["data=logistics", "model.n_estimators=5", "model.n_jobs=1"])
+    cfg.paths.artifacts_dir = str(tmp_path)
+    cfg.data.path = str(tmp_path / "labels.csv")
+    cfg.data.drop_columns = ["Maintenance_Cost", "optional_id"]
+    # 结算费用直接编码标签，若未排除，模型将依赖预测时不可得的数据。
+    pd.DataFrame(
+        {
+            "Maintenance_Required": [0, 1] * 30,
+            "Maintenance_Cost": [0, 500] * 30,
+            "mileage": [0, 100] * 30,
+        }
+    ).to_csv(cfg.data.path, index=False)
+    assert run(cfg) == {"n_false_positives": 0, "n_false_negatives": 0}
+    (directory,) = (tmp_path / "classification/logistics/baseline").iterdir()
+    manifest = json.loads((directory / "manifest.json").read_bytes())
+    assert manifest["required_raw_columns"] == ["mileage"]
+    assert "Maintenance_Cost" in manifest["excluded_columns"]
+    model = joblib.load(directory / "model.joblib")
+    assert model.predict(pd.DataFrame({"mileage": [100, 0]})).tolist() == [1, 0]
+
+
 def test_holdout_counts_multiplicity_and_aligns_label_encodings() -> None:
     train = pd.DataFrame({"class": ["neg", "pos", "neg"], "sensor": [0, 1, 2]})
     test = pd.DataFrame({"sensor": [1.0, 0.0], "class": [1, 0]})

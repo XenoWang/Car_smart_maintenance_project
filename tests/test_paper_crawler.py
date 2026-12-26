@@ -107,6 +107,40 @@ def test_reading_list_marks_truncation(crawler) -> None:
     assert all("上限" in message for message in report["errors"])
 
 
+@pytest.mark.parametrize("source", ["crossref", "arxiv"])
+@pytest.mark.parametrize("all_bad", [False, True])
+def test_invalid_year_isolated_within_source(crawler, monkeypatch, source, all_bad) -> None:
+    # 只有中间一条损坏时，两侧的不同文献都应保留。全坏时不能报告为无匹配。
+    titles = ["Scania APS failure A", "Scania APS failure B", "Scania APS failure C"]
+    if source == "crossref":
+        items = json.loads(metadata(*titles))["message"]["items"]
+        items[1]["issued"]["date-parts"] = [["unknown"]]
+        data = json.dumps({"message": {"items": items[1:2] if all_bad else items}}).encode()
+        key, expected = "doi", {"10.1234/example0", "10.1234/example2"}
+    else:
+        entries = [
+            f"<entry><id>https://arxiv.org/abs/2101.0000{i}v1</id><title>{title}</title>"
+            f"<published>{year}-01-01T00:00:00Z</published></entry>"
+            for i, (title, year) in enumerate(zip(titles, ["2021", "xxxx", "2021"], strict=True), 1)
+        ]
+        body = entries[1] if all_bad else "".join(entries)
+        data = f'<feed xmlns="http://www.w3.org/2005/Atom">{body}</feed>'.encode()
+        key, expected = "arxiv_id", {"2101.00001v1", "2101.00003v1"}
+
+    monkeypatch.setattr(crawler.Client, "get", Mock(return_value=data))
+    code = crawler.main(["--topics", "aps", "--sources", source])
+    (run,) = crawler.OUTPUT.iterdir()
+    report = json.loads((run / "papers.json").read_bytes())
+    (query,) = report["queries"]
+    assert query["invalid"] == 1 and report["errors"]
+    if all_bad:
+        assert code == 2 and report["status"] == "failed" and report["papers"] == []
+    else:
+        assert code == 1 and report["status"] == "partial"
+        assert (query["received"], query["matched"]) == (3, 2)
+        assert {paper[key] for paper in report["papers"]} == expected
+
+
 def test_partial_failure_keeps_results_without_exception_details(crawler, monkeypatch) -> None:
     get = Mock(side_effect=[metadata("Scania APS failure"), OSError("fixture-private-data")])
     monkeypatch.setattr(crawler.Client, "get", get)

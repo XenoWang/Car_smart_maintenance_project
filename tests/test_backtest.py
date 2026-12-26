@@ -97,6 +97,33 @@ def test_duplicate_columns_and_unrepresentable_penalties_are_rejected(policy: Po
         run_backtest(events, schedules, scores, policy, cost_fp=1e308)
 
 
+def test_blank_ids_rejected_before_filtering_and_numeric_vehicles_supported(policy) -> None:
+    events = pd.DataFrame(
+        {
+            "vehicle_id": [0, 7],
+            "module": ["example", "unrelated"],
+            "date": ["2026-01-01", "2026-01-02"],
+            "odometer": [1000, 2000],
+            "is_breakdown": [0, 0],
+        }
+    )
+    scores = pd.Series({0: 0.5})
+    schedules = (ModuleSchedule("example", 10000, 12),)
+    result = run_backtest(events, schedules, scores, policy)
+    # 0 是有效车号。另一辆车只有未知模块，不应需要评分或计罚分。
+    assert result.n_vehicles == 1
+    assert result.cost_base == result.cost_policy == 10
+    for field in ("module", "vehicle_id"):
+        for blank in ("", " \t"):
+            invalid = events.copy()
+            invalid[field] = invalid[field].astype(object)
+            invalid.at[1, field] = blank
+            with pytest.raises(ValueError, match="标识"):
+                run_backtest(invalid, schedules, scores, policy)
+    with pytest.raises(ValueError, match="模块名"):
+        run_backtest(events, (ModuleSchedule(" ", 10000, 12),), scores, policy)
+
+
 def test_count_only_vehicles_with_known_modules(policy: PolicyConfig) -> None:
     events = pd.DataFrame(
         {

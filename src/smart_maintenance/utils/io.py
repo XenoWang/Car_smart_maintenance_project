@@ -13,6 +13,13 @@ from typing import Any
 import joblib
 
 
+def is_aps_header(line: str) -> bool:
+    """识别许可文本后的标签字段，不要求 class 一定位于首列。"""
+    if "," not in line or "class" not in line:
+        return False
+    return any(name.strip() == "class" for name in next(csv.reader([line])))
+
+
 def validated_csv_header(lines: Iterable[str], *, required_label: str | None = None) -> list[str]:
     """在表格解析器推断索引前核对逻辑记录，支持带逗号或换行的引号字段。"""
     def checked_lines() -> Iterator[str]:

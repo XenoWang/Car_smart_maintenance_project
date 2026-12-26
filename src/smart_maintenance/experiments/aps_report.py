@@ -17,6 +17,13 @@ VARIANTS = ("A0", "A1", "A2")
 FoldRecords = dict[tuple[str, int], tuple[pd.DataFrame, dict[str, Any]]]
 
 
+def variants_for(options: DictConfig) -> tuple[str, ...]:
+    enabled = options.get("include_a3", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("include_a3 必须是布尔值")
+    return (*VARIANTS, "A3") if enabled else VARIANTS
+
+
 def error_counts(table: pd.DataFrame) -> dict[str, int]:
     if table.empty:
         return {"rows": 0, "fp": 0, "fn": 0, "cost": 0}
@@ -36,6 +43,14 @@ def _rates(table: pd.DataFrame, counts: dict[str, int]) -> dict[str, float | int
 
 
 def scores(table: pd.DataFrame, high_missing: float) -> dict[str, Any]:
+    if (
+        isinstance(high_missing, bool)
+        or not isinstance(high_missing, (int, float))
+        or not 0 <= high_missing <= 1
+        or table["missing_fraction"].isna().any()
+        or not table["missing_fraction"].between(0, 1).all()
+    ):
+        raise ValueError("分层阈值和逐行缺失率必须是 [0, 1] 内的有限数")
     if set(table["label"]) != {0, 1} or not table["probability"].between(0, 1).all():
         raise ValueError("评估需要两个类别和有效的预测概率")
     counts = error_counts(table)
@@ -116,7 +131,8 @@ def summarize(
     seed: int,
 ) -> dict[str, Any]:
     groups: dict[str, Any] = {}
-    for name in VARIANTS:
+    variants = variants_for(options)
+    for name in variants:
         table, folds = tables[name], results[name]
         if not np.array_equal(table["row_id"], np.arange(options.expected_train_rows)):
             raise ValueError("外层验证的原始行号有遗漏或重复")
@@ -138,6 +154,23 @@ def summarize(
         }
         if name != "A0":
             paired = paired_comparison(tables["A0"], table, options, seed)
+            if name == "A3":
+                additions = [row["features"]["selected_added"] for row in folds]
+                indicators = [
+                    sum(col.startswith("numeric__missingindicator_") for col in selected)
+                    for selected in additions
+                ]
+                histograms = [
+                    len(selected) - markers
+                    for selected, markers in zip(additions, indicators, strict=True)
+                ]
+                groups[name]["selected_indicators"] = indicators
+                groups[name]["selected_histograms"] = histograms
+                if (
+                    not any(i and h for i, h in zip(indicators, histograms, strict=True))
+                    and paired["status"] != "manual_review"
+                ):
+                    paired["status"] = "incomplete_combination"
             lost_columns = []
             for base, trial in zip(results["A0"], folds, strict=True):
                 lost_columns.append(
@@ -147,8 +180,20 @@ def summarize(
             if not any(groups[name]["added_selected"]) and paired["status"] != "manual_review":
                 paired["status"] = "no_added_features"
             groups[name]["comparison"] = paired
-    eligible = [name for name in VARIANTS[1:] if groups[name]["comparison"]["status"] == "eligible"]
+    eligible = [name for name in variants[1:] if groups[name]["comparison"]["status"] == "eligible"]
     eligible.sort(key=lambda name: (groups[name]["cost"], groups[name]["fn"], name))
+    if "A3" in groups:
+        # 只在所有折外预测完成后按同一行号回看，子集不参与拟合或选阈值。
+        positives = tables["A0"]["label"].eq(1)
+        votes = sum(tables[name]["prediction"].to_numpy(dtype=int) for name in VARIANTS)
+        missed = positives & (votes == 0)
+        detected = tables["A3"]["prediction"].eq(1)
+        groups["A3"]["common_misses"] = {
+            "count": int(missed.sum()),
+            "recovered": int((missed & detected).sum()),
+            "remaining": int((missed & ~detected).sum()),
+            "new_vs_all": int((positives & (votes == len(VARIANTS)) & ~detected).sum()),
+        }
     return {
         "stage": "nested_training_only",
         "groups": groups,
@@ -162,13 +207,15 @@ def summarize(
     }
 
 
-def _precision_recall_plot(directory: Path, records: FoldRecords, outer_folds: int) -> None:
+def _precision_recall_plot(
+    directory: Path, records: FoldRecords, outer_folds: int, variants: tuple[str, ...]
+) -> None:
     """各折单独画曲线，只标出内层已确定的决策点，绝不据外层曲线重新选阈值。"""
     from matplotlib.figure import Figure
 
-    fig = Figure(figsize=(13, 5), layout="constrained")
-    axes = fig.subplots(1, len(VARIANTS), sharey=True)
-    for name, axis in zip(VARIANTS, axes, strict=True):
+    fig = Figure(figsize=(4.4 * len(variants), 5), layout="constrained")
+    axes = fig.subplots(1, len(variants), sharey=True)
+    for name, axis in zip(variants, axes, strict=True):
         for fold in range(1, outer_folds + 1):
             table, info = records[name, fold]
             metrics = info["metrics"]
@@ -212,11 +259,12 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
     from matplotlib.figure import Figure
 
     groups = summary["groups"]
+    variants = tuple(groups)
     lines = [
         "# APS 训练集嵌套交叉验证",
         "",
         f"建议保留或复评 **{summary['recommended']}**。未读取官方测试集，未切换默认模型。",
-        f"三组均完成 {summary['outer_folds']} 折，每组覆盖 {groups['A0']['rows']} 条训练样本。"
+        f"{len(variants)} 组均完成 {summary['outer_folds']} 折，每组覆盖 {groups['A0']['rows']} 条训练样本。"
         "已核验逐行预测、阈值和折指标。完整报告须与同目录的 `complete.json` 一同使用。",
         "",
         "| 组别 | FP | FN | 总分 | 每万条 | 精确率 | 召回率 | AP | ROC-AUC | 阈值标准差 |",
@@ -249,14 +297,27 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
         "",
         "每折成本按 10 × FP + 500 × FN 计算。差值为候选减 A0，负数表示改善，零分差不计胜。",
         "",
-        "| 外层折 | A0 | A1 | A1 − A0 | A2 | A2 − A0 |",
-        "|---:|---:|---:|---:|---:|---:|",
+        "| 外层折 | A0 |" + "".join(f" {name} | {name} − A0 |" for name in variants[1:]),
+        "|" + "---:|" * (2 * len(variants)),
     ]
     for index, base in enumerate(groups["A0"]["fold_costs"]):
-        first, second = (groups[name]["fold_costs"][index] for name in VARIANTS[1:])
+        costs = (groups[name]["fold_costs"][index] for name in variants[1:])
         lines.append(
-            f"| {index + 1} | {base} | {first} | {first - base:+d} | {second} | {second - base:+d} |"
+            f"| {index + 1} | {base} |" + "".join(f" {cost} | {cost - base:+d} |" for cost in costs)
         )
+    if "A3" in groups:
+        trial = groups["A3"]
+        missed = trial["common_misses"]
+        lines += [
+            "",
+            "## A3 组合诊断",
+            "",
+            f"前三组共同漏报 {missed['count']} 条，A3 检出 {missed['recovered']} 条，"
+            f"仍漏报 {missed['remaining']} 条。前三组均检出但 A3 漏报 {missed['new_vs_all']} 条。",
+            "",
+            f"各折入选的原始缺失标记数为 {trial['selected_indicators']}，"
+            f"直方图衍生列数为 {trial['selected_histograms']}。至少一折须同时保留两类新增特征。",
+        ]
     lines += [
         "",
         "## 复评条件",
@@ -277,8 +338,9 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
         "manual_review": "漏报增加，人工决策",
         "no_improvement": "成本未降低",
         "no_added_features": "新增特征均被筛除",
+        "incomplete_combination": "没有一折同时保留两类特征",
     }
-    for name in VARIANTS[1:]:
+    for name in variants[1:]:
         comparison = groups[name]["comparison"]
         pct = comparison["cost_delta_pct"]
         change = "无定义" if pct is None else f"{pct:+.2f}%"
@@ -299,7 +361,7 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
         "| 组别 | 纠正漏报 | 新增漏报 | 纠正误报 | 新增误报 |",
         "|---|---:|---:|---:|---:|",
     ]
-    for name in VARIANTS[1:]:
+    for name in variants[1:]:
         pair = groups[name]["comparison"]
         lines.append(
             f"| {name} | {pair['corrected_fn']} | {pair['introduced_fn']} | "
@@ -332,22 +394,24 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
                 f"{_percent(rates['fn_rate'])} | {rates['negative']} | {counts['fp']} | "
                 f"{_percent(rates['fp_rate'])} |"
             )
-    _precision_recall_plot(directory, records, summary["outer_folds"])
+    _precision_recall_plot(directory, records, summary["outer_folds"], variants)
     fig = Figure(figsize=(10, 4), layout="constrained")
     left, right = fig.subplots(1, 2)
     positions = np.arange(1, summary["outer_folds"] + 1)
-    for offset, name in enumerate(VARIANTS, start=-1):
-        left.bar(positions + offset * 0.26, groups[name]["fold_costs"], width=0.25, label=name)
+    width = 0.8 / len(variants)
+    for index, name in enumerate(variants):
+        offset = (index - (len(variants) - 1) / 2) * width
+        left.bar(positions + offset, groups[name]["fold_costs"], width=width * 0.96, label=name)
     left.set(xlabel="Outer fold", ylabel="APS cost", title="Held-out cost by fold")
     left.set_xticks(positions)
-    left.legend(loc="upper center", ncols=3)
+    left.legend(loc="upper center", ncols=len(variants))
     left.margins(y=0.22)
-    positive = [10 * groups[name]["fp"] for name in VARIANTS]
-    right.bar(VARIANTS, positive, label="10 x FP")
+    positive = [10 * groups[name]["fp"] for name in variants]
+    right.bar(variants, positive, label="10 x FP")
     bars = right.bar(
-        VARIANTS, [500 * groups[name]["fn"] for name in VARIANTS], bottom=positive, label="500 x FN"
+        variants, [500 * groups[name]["fn"] for name in variants], bottom=positive, label="500 x FN"
     )
-    right.bar_label(bars, labels=[str(groups[name]["cost"]) for name in VARIANTS], padding=3)
+    right.bar_label(bars, labels=[str(groups[name]["cost"]) for name in variants], padding=3)
     right.margins(y=0.26)
     right.set(title="Total cost by error type", ylabel="APS cost")
     right.legend(loc="upper center", ncols=2)

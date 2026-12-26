@@ -92,6 +92,34 @@ def test_invalid_probability_input(scores) -> None:
         find_cost_optimal_threshold([0, 1], scores)
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        np.array([0 + 1j, 1 + 2j]),
+        np.array([0, 1], dtype="timedelta64[ns]"),
+        np.array([0, 1], dtype="datetime64[ns]"),
+        np.array([0.1, pd.Timestamp("2026-01-01")], dtype=object),
+    ],
+)
+def test_metrics_reject_lossy_scores_and_thresholds(invalid) -> None:
+    # 强制转浮点会将前三种非法输入悄悄变为完美匹配的 [0, 1]。
+    with pytest.raises(ValueError, match="实数"):
+        expected_calibration_error([0, 1], invalid)
+    with pytest.raises(ValueError, match="实数"):
+        classification_summary([0, 1], [0, 1], invalid)
+    with pytest.raises(ValueError, match="实数"):
+        find_cost_optimal_threshold([0, 1], invalid)
+    with pytest.raises(ValueError, match="实数"):
+        find_cost_optimal_threshold([0, 1], [0.2, 0.8], thresholds=invalid)
+
+
+def test_numeric_ranking_scores_do_not_require_probability_bounds() -> None:
+    # AUC 只依赖排序，两条正例的分数都严格高于两条负例。
+    ranks = pd.Series([-4, 3, -2, 5], dtype="Float64")
+    result = classification_summary([0, 1, 0, 1], [0, 1, 0, 1], ranks)
+    assert result["roc_auc"] == 1.0
+
+
 def test_rejects_empty_grid_negative_cost_and_zero_bins() -> None:
     with pytest.raises(ValueError):
         find_cost_optimal_threshold([1], [0.1], thresholds=np.array([]))

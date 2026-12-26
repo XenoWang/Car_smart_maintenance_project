@@ -58,8 +58,6 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
             raise ValueError("分类标签索引必须与训练样本一致")
         if not 0 <= self.missing_threshold <= 1:
             raise ValueError("缺失率阈值必须在 [0, 1] 内")
-        if self.add_indicator and self.histogram_groups:
-            raise ValueError("本轮不允许组合缺失标记和直方图特征")
         raw = X.columns
         derived: list[str] = []
         if self.histogram_groups:
@@ -93,6 +91,11 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
             ]
         ).set_output(transform="pandas")
         encoded = encoder.fit_transform(self._inputs(X, columns, categories, escape=True))
+        if self.add_indicator and derived:
+            # A3 仅加入 A1 的原始缺失信号，零总量导致的未定义占比不额外标记。
+            encoded = encoded.drop(
+                columns=[f"numeric__missingindicator_{name}" for name in derived], errors="ignore"
+            )
         # cross_val_predict 传入按训练折行顺序排列的数组，相关性计算按索引对齐。
         labels = pd.Series(np.asarray(y), index=X.index)
         selected = selected_columns(encoded, labels, self.corr_threshold, self.min_variance)

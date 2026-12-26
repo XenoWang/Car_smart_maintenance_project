@@ -23,7 +23,7 @@ from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from smart_maintenance.utils.io import atomic_output, validated_csv_header
+from smart_maintenance.utils.io import atomic_output, is_aps_header, validated_csv_header
 
 DATA_DIR = Path("data")
 PROXY = os.environ.get("PROXY", "http://127.0.0.1:7897")
@@ -130,14 +130,18 @@ def _valid_download(path: Path, required: tuple[str, ...] = ()) -> bool:
                 return False
             if not names.issuperset(required) or archive.testzip() is not None:
                 return False
+            aps_columns: set[str] | None = None
             for name in required:
                 if name not in APS_FILES:
                     continue
                 with archive.open(name) as raw, TextIOWrapper(raw, encoding="utf-8-sig") as stream:
-                    header = next((line for line in stream if line.startswith(("class,", '"class",'))), None)
+                    header = next((line for line in stream if is_aps_header(line)), None)
                     if header is None:
                         return False
-                    validated_csv_header(chain([header], stream), required_label="class")
+                    columns = set(validated_csv_header(chain([header], stream), required_label="class"))
+                    if aps_columns is not None and columns != aps_columns:
+                        return False
+                    aps_columns = columns
             return True
     except (zipfile.BadZipFile, EOFError, zlib.error, ValueError):
         return False

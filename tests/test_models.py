@@ -184,6 +184,40 @@ def test_failed_score_refit_preserves_predictions_and_rejects_wrong_model(tmp_pa
         SurvivalModel.load(destination)
 
 
+def test_invalid_wear_types_preserve_score_direction_and_schema() -> None:
+    data = pd.DataFrame({"signal": [0.0, 1.0, 2.0]})
+    model = DrivingScoreModel(alpha=0).fit(data, pd.Series([0, 1, 2], dtype="Float64"))
+    # 无正则单变量精确拟合，标准化后取反应为 1、0.5、0。
+    for invalid in (
+        pd.Series([3 + 1j, 2 + 1j, 1 + 1j]),
+        pd.Series(pd.date_range("2026-01-01", periods=3)),
+        pd.Series(pd.to_timedelta([1, 2, 3], unit="D")),
+    ):
+        with pytest.raises(ValueError, match="实数"):
+            model.fit(data.rename(columns={"signal": "other"}), invalid)
+        np.testing.assert_allclose(model.predict(data), [1.0, 0.5, 0.0], atol=1e-12)
+
+
+def test_survival_requires_unambiguous_numeric_days_and_preserves_refit_state() -> None:
+    data = pd.DataFrame({"signal": [0.0, 1.0, 2.0]})
+    labels = pd.DataFrame(
+        {"duration": [4, 8, 12], "duration_days": [4.0, 8.0, 12.0], "event": [1, 0, 0]}
+    )
+    model = SurvivalModel().fit(data, labels)
+    # 两列同义，唯一事件在第 4 天。无效重训不能改变已保存的积分上限。
+    assert model.expected_time_to_service(data).tolist() == [4.0] * 3
+    with pytest.raises(ValueError, match="不一致"):
+        model.fit(data, labels.assign(duration_days=[5, 8, 12]))
+    for invalid in (
+        labels.assign(duration_days=pd.to_timedelta([4, 8, 12], unit="D")),
+        labels.drop(columns="duration_days").assign(duration=pd.date_range("2026-01-01", periods=3)),
+        labels.drop(columns="duration").assign(duration_days=[5 + 1j, 8, 12]),
+    ):
+        with pytest.raises(ValueError, match="实数"):
+            model.fit(data.rename(columns={"signal": "other"}), invalid)
+        assert model.expected_time_to_service(data).tolist() == [4.0] * 3
+
+
 def test_failed_cox_refit_preserves_fitted_schema_and_time_grid() -> None:
     data = pd.DataFrame({"age": [0.0, 1.0, 2.0]})
     labels = pd.DataFrame({"duration": [4, 8, 12], "event": [1, 0, 0]})

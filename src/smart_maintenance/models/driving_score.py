@@ -16,6 +16,7 @@ from sklearn.linear_model import Ridge
 from sklearn.preprocessing import StandardScaler
 
 from smart_maintenance.data.features import wear_index
+from smart_maintenance.evaluate.metrics import as_real_values
 from smart_maintenance.models.registry import BaseModel
 
 
@@ -43,7 +44,7 @@ class DrivingScoreModel(BaseModel):
         """
         target = wear_index(X) if y is None else y
         self._validate_single_target(X, target)
-        values = np.asarray(target, dtype=float)
+        values = as_real_values(target, "磨损目标")
         low, high = float(values.min()), float(values.max())
         if not np.isfinite(high - low) or high - low <= 1e-9:
             raise ValueError("磨损目标必须有限且有差异，无法用常量目标评分")

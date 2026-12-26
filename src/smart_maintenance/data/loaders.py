@@ -11,7 +11,7 @@ import pandas as pd
 from omegaconf import DictConfig
 from pandas.io.common import get_handle
 
-from smart_maintenance.utils.io import validated_csv_header
+from smart_maintenance.utils.io import is_aps_header, validated_csv_header
 from smart_maintenance.utils.logging import get_logger
 
 log = get_logger(__name__)
@@ -119,7 +119,7 @@ def _find_header_row(path: Path) -> int:
     """UCI 分发的文件在头部内嵌 GPL 许可证文本, 定位真正表头所在行 (0-based)."""
     with get_handle(path, "r", encoding="utf-8-sig", compression="infer", errors="replace") as source:
         for i, line in enumerate(source.handle):
-            if line.startswith(("class,", '"class",')):
+            if is_aps_header(line):
                 return i
     return 0
 
@@ -151,7 +151,12 @@ def load_cmapss(dir_path: str | Path, subset: str = "FD001") -> dict[str, pd.Dat
     cols = ["unit", "cycle", "setting1", "setting2", "setting3"] + [f"s{i}" for i in range(1, 22)]
 
     def read_matrix(prefix: str, columns: list[str]) -> pd.DataFrame:
-        frame = pd.read_csv(dir_path / f"{prefix}_{subset}.txt", sep=r"\s+", header=None)
+        with (dir_path / f"{prefix}_{subset}.txt").open("rb") as source:
+            # 空白分隔的矩阵不走 CSV 预检，避免解析器把损坏数值截断为有效前缀。
+            if any(b"\x00" in block for block in iter(lambda: source.read(1 << 20), b"")):
+                raise ValueError(f"C-MAPSS {prefix} 文件包含 NUL 字符")
+            source.seek(0)
+            frame = pd.read_csv(source, sep=r"\s+", header=None)
         if len(frame.columns) != len(columns) or frame.isna().any().any():
             raise ValueError(f"C-MAPSS {prefix} 文件列数不符或存在缺失字段")
         if any(
@@ -180,6 +185,21 @@ def load_cmapss(dir_path: str | Path, subset: str = "FD001") -> dict[str, pd.Dat
     return {"train": train, "test": test, "rul": rul}
 
 
+def _ved_temperature(frame: pd.DataFrame) -> pd.DataFrame:
+    """合并两种摄氏温度列名，只允许缺失互补或相同读数。"""
+    column, alias = "OAT[DegC]", "Outside Air Temperature[DegC]"
+    if alias not in frame:
+        return frame
+    if column not in frame:
+        return frame.rename(columns={alias: column})
+    main, other = frame[column], frame[alias]
+    if (main.notna() & other.notna() & main.ne(other)).any():
+        raise ValueError("VED 的 OAT 与 Outside Air Temperature 温度读数冲突")
+    result = frame.drop(columns=alias)
+    result[column] = main.fillna(other)
+    return result
+
+
 def load_ved_dynamic(dynamic_dir: str | Path, weeks: int | None = None) -> pd.DataFrame:
     """拼接 VED 解压后的周级 CSV (weeks 限制读取周数, 便于快速验证)."""
     def week_order(path: Path) -> tuple[bool, int, str]:
@@ -195,9 +215,7 @@ def load_ved_dynamic(dynamic_dir: str | Path, weeks: int | None = None) -> pd.Da
         raise FileNotFoundError(f"{dynamic_dir} 下未找到周级 CSV, 请先运行 scripts/extract_ved.py")
     frames = []
     for path in files:
-        frame = _read_csv(path, dtype=VED_DTYPES)
-        if "OAT[DegC]" not in frame:
-            frame = frame.rename(columns={"Outside Air Temperature[DegC]": "OAT[DegC]"})
+        frame = _ved_temperature(_read_csv(path, dtype=VED_DTYPES))
         validate_columns(frame, ["VehId", "Trip", "Timestamp(ms)", *VED_SIGNALS])
         frames.append(frame)
     return pd.concat(frames, ignore_index=True)
@@ -213,6 +231,7 @@ VED_SIGNALS = {
 
 def ved_trip_samples(ved: pd.DataFrame) -> pd.DataFrame:
     """统一 VED 周表字段和单位，时间保留到毫秒。"""
+    ved = _ved_temperature(ved)
     validate_columns(ved, ["VehId", "Trip", "Timestamp(ms)", *VED_SIGNALS])
     trips = ved[["VehId", "Trip", *VED_SIGNALS]].rename(columns=VED_SIGNALS)
     trips["t"] = ved["Timestamp(ms)"] / 1000.0

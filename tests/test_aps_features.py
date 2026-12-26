@@ -99,7 +99,23 @@ def test_a2_derives_before_imputation_and_preserves_raw_contract(tmp_path: Path)
     assert not any("missingindicator" in col for col in result)
     with pytest.raises(ValueError, match="ee_009"):
         restored.transform(probe.drop(columns="ee_009"))
-    with pytest.raises(ValueError, match="组合"):
-        BaselineFeatures(0.5, 0, 1, add_indicator=True, histogram_groups=GROUPS).fit(
-            data, np.array([0, 0, 1, 1, 0, 1])
-        )
+
+
+def test_a3_combines_raw_indicators_and_histograms_without_derived_flags(tmp_path: Path) -> None:
+    # 新的 A3 契约允许组合，保留 A2 原有零和、缺测和原始字段约束。
+    data = histograms()
+    combined = BaselineFeatures(0.5, 0.0, 1.0, add_indicator=True, histogram_groups=GROUPS)
+    combined.fit(data, np.array([0, 0, 1, 1, 0, 1]))
+    destination = tmp_path / "a3.joblib"
+    joblib.dump(combined, destination)
+    restored = joblib.load(destination)
+    probe = data.loc[[12, 67, 19], ::-1].assign(ag_sum=999, ag_ratio_000=99)
+    actual = restored.transform(probe)
+    assert actual.index.tolist() == [12, 67, 19]
+    assert actual["numeric__ag_sum"].tolist() == [3, 0, 4]
+    assert actual["numeric__ag_ratio_000"].tolist() == [0.25, 0.25, 0.25]
+    assert actual["numeric__missingindicator_ag_001"].tolist() == [1, 0, 0]
+    markers = {col for col in actual if "missingindicator" in col}
+    assert markers == {f"numeric__missingindicator_{name}" for name in data.columns}
+    with pytest.raises(ValueError, match="ee_009"):
+        restored.transform(probe.drop(columns="ee_009"))

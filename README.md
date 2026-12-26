@@ -86,6 +86,8 @@ python -X utf8 scripts/run_aps_experiments.py preflight
 python -X utf8 scripts/run_aps_experiments.py preflight --resume "已有运行目录"
 python -X utf8 scripts/run_aps_experiments.py compare
 python -X utf8 scripts/run_aps_experiments.py compare --resume "已有运行目录"
+python -X utf8 scripts/run_aps_experiments.py preflight --include-a3
+python -X utf8 scripts/run_aps_experiments.py compare --include-a3
 python -X utf8 scripts/run_aps_experiments.py reevaluate --run-dir "完整运行目录" --candidate A1
 ```
 
@@ -96,15 +98,18 @@ python -X utf8 scripts/run_aps_experiments.py reevaluate --run-dir "完整运行
 | A0 | 复用原基线的缺失过滤、中位数、方差和相关性筛选、随机森林。 |
 | A1 | 对训练折保留且有缺测的数值列增加缺失标记，验证时不新增列。 |
 | A2 | 在填充前对 ag、ay、az、ba、cn、cs、ee 的十个原始分箱分别计算总量和占比。部分缺失则整组衍生量缺失，零总量保留 0、比例缺失。最多新增 77 列。 |
+| A3（可选） | 同时保留 A1 的原始数值缺失标记和 A2 的直方图衍生量。未定义的衍生量不再添加缺失标记。 |
+
+默认运行 A0、A1、A2。加 `--include-a3` 后四组共享相同划分，共需 80 次拟合。恢复、只读核验和单独授权的复评须使用与建档时相同的开关。四组报告会列出 A3 各折实际入选的两类新增特征，以及前三组共同漏报中被 A3 检出的数量。至少一折同时选中两类新增特征才能视为组合有效，晋级仍须满足下方全部条件。共同漏报子集只用于诊断。
 
 [实验配置](configs/experiments/aps_feature_ablation.yaml)继承 [APS 数据与计分](configs/data/scania_aps.yaml)、[模型](configs/model/module_weights.yaml)和[基线全局参数](configs/config.yaml)。仅实验入口读取这份附加配置。路径默认相对仓库根目录，可用 `SM_DATA_DIR` 指定数据根目录。
 
-- 固定种子 42，三组共享外层五折和每个训练部分的内层三折。组和折顺序执行，每次重新建林。拟合时树并行，推理时固定树累加顺序，以便核对序列化往返。每个外层折独立在内层折外概率上比较 0.01 至 0.99 共 99 个阈值，同分选较低者。比较共需 60 次拟合。
+- 固定种子 42，各组共享外层五折和每个训练部分的内层三折。组和折顺序执行，每次重新建林。拟合时树并行，推理时固定树累加顺序，以便核对序列化往返。每个外层折独立在内层折外概率上比较 0.01 至 0.99 共 99 个阈值，同分选较低者。默认三组共需 60 次拟合。
 - 在 `outputs/experiments/aps_feature_ablation/<运行编号>/` 查看 `report.md`、`summary.json`、`comparison.png` 和 `precision_recall.png`。每组每折的 `fold.json` 记录参数、特征、分数和资源使用。`inner_oof.csv` 只含该折的训练样本，`predictions.csv` 只含外层验证样本。`splits.csv` 中的行号是从 0 起的原始记录序号，内层列中的 0 表示外层留出。模型接收原始字段。
 - 阅读报告时，先看相对 A0 纠正和新增的漏报、误报，再比较不同缺失程度下的漏报率和误报率。分母分别为各层正例数和负例数，分母为零时记为无样本。精确率与召回率图每折单独绘制，圆点来自内层已选阈值。外层曲线只供诊断，不用于重新选阈值或修改晋级规则。依据见 [Fu 等的类别不平衡评估研究](https://pubmed.ncbi.nlm.nih.gov/30548291/)和 [APS 缺失值比较研究](https://www.mecs-press.org/ijitcs/ijitcs-v11-n2/v11n2-3.html)。
 - 按折恢复要求训练文件、有效配置、源码、环境版本和划分一致。先核验所有已完成折的文件摘要、内层分配、阈值、外层预测与指标，通过后才重训未完成折。不会载入旧森林。已完成文件缺失或摘要冲突时停止，保留原目录供排查。源码变化后请新建运行。只使用自己可信的本机目录。
 - 同一批外层样本按类别做 10,000 次配对重采样，报告候选减 A0 的成本差和 95% 区间。区间只反映固定外层预测的抽样波动。要求成本下降、至少四折改善、累计漏报不增加、区间上界小于零且新增特征实际入选。成本下降但漏报增加的结果单列。默认按成本、漏报数和组名依次排序，建议结果不会自动修改普通训练入口。
-- `reevaluate` 单独校验完整对照结果，全程锁定该运行目录。`--candidate A0` 只复评基线，指定合格的 A1 或 A2 时同时复评 A0 与该候选。对全部训练样本重新做三折阈值选择并拟合，所有模型冻结后才读取官方测试文件。结果单独保存至 `official/<复评编号>/official.json`。对照与复评都以各自目录的 `complete.json` 为完成标记。公开测试集曾用于历史探索，本次属于复评。
+- `reevaluate` 单独校验完整对照结果，全程锁定该运行目录。`--candidate A0` 只复评基线，指定合格的 A1、A2 或 A3 时同时复评 A0 与该候选。对全部训练样本重新做三折阈值选择并拟合，所有模型冻结后才读取官方测试文件。结果单独保存至 `official/<复评编号>/official.json`。对照与复评都以各自目录的 `complete.json` 为完成标记。公开测试集曾用于历史探索，本次属于复评。
 
 ## 论文检索
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
@@ -138,6 +139,15 @@ def build_classifier(
 
 def run(cfg: DictConfig) -> dict[str, Any]:
     root = _experiment_dir(cfg)
+    excluded = cfg.data.drop_columns
+    if (
+        not isinstance(excluded, Sequence)
+        or isinstance(excluded, (str, bytes))
+        or any(not isinstance(name, str) or not name or name.strip() != name for name in excluded)
+    ):
+        raise ValueError("drop_columns 必须是非空字段名组成的列表，可用空列表表示不排除")
+    if not isinstance(cfg.experiment.mlflow_enabled, bool):
+        raise ValueError("mlflow_enabled 必须为布尔值")
     if cfg.experiment.resume:
         raise ValueError("分类基线只允许从零训练。请使用 experiment.resume=false。")
     aps = cfg.data.name == "scania_aps"
@@ -165,7 +175,7 @@ def run(cfg: DictConfig) -> dict[str, Any]:
         overlap = check_aps_holdout(train, official_test)
         test = official_test
         split = "official_aps_test"
-    dropped = [target, *cfg.data.drop_columns]
+    dropped = [target, *excluded]
     # 使用重新命名的标签时，源数据里可能同时留有原标签。
     original = {"vehicle_maintenance": VEHICLE_TARGET, "logistics": LOGISTICS_TARGET}.get(
         cfg.data.name

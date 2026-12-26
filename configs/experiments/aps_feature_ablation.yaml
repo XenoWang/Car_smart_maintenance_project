@@ -1,6 +1,7 @@
 # 仅供仓库实验入口使用。模型、预处理、折外网格及计分继承现有分类配置。
 output_dir: outputs/experiments/aps_feature_ablation
 outer_folds: 5
+include_a3: false
 min_winning_folds: 4
 bootstrap_samples: 10000
 confidence: 0.95

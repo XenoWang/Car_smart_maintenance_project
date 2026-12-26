@@ -12,6 +12,10 @@ def bin_names(group: str) -> list[str]:
     return [f"{group}_{index:03d}" for index in range(10)]
 
 
+def derived_names(group: str) -> list[str]:
+    return [f"{group}_sum", *(f"{group}_ratio_{i:03d}" for i in range(10))]
+
+
 def histogram_features(
     frame: pd.DataFrame, groups: tuple[str, ...] = HISTOGRAM_GROUPS
 ) -> pd.DataFrame:
@@ -31,7 +35,8 @@ def histogram_features(
             total = bins.sum(axis=1)  # NaN 传播，禁止跳过缺失分箱求部分和
         ratios = np.full_like(bins, np.nan)
         np.divide(bins, total[:, None], out=ratios, where=total[:, None] > 0)
-        features[f"{group}_sum"] = total
-        for index in range(10):
-            features[f"{group}_ratio_{index:03d}"] = ratios[:, index]
+        total_name, *ratio_names = derived_names(group)
+        features[total_name] = total
+        for index, name in enumerate(ratio_names):
+            features[name] = ratios[:, index]
     return pd.DataFrame(features, index=frame.index)

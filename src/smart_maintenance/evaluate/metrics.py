@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date, time, timedelta
 from math import isfinite
 from numbers import Real
 from typing import TypeAlias
@@ -45,8 +46,22 @@ def _binary(values: Labels, size: int | None = None) -> np.ndarray:
     return labels.astype(int, copy=False)
 
 
+def as_real_values(values: object, field: str) -> np.ndarray:
+    """转换前排除会丢失虚部或被解释成底层时间刻度的值，保留原始形状。"""
+    raw = np.asarray(values)
+    invalid = (complex, np.complexfloating, date, time, timedelta, np.datetime64, np.timedelta64)
+    if raw.dtype.kind in "cMm" or (
+        raw.dtype.kind == "O" and any(isinstance(value, invalid) for value in raw.flat)
+    ):
+        raise ValueError(f"{field}必须使用实数，不能使用复数、日期或带单位的时长")
+    try:
+        return raw.astype(float, copy=False)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{field}无法转换为实数") from exc
+
+
 def _probabilities(values: Scores, size: int | None = None) -> np.ndarray:
-    scores = np.asarray(values, dtype=float)
+    scores = as_real_values(values, "概率或候选阈值")
     if scores.ndim != 1 or not scores.size or (size is not None and scores.size != size):
         raise ValueError("概率或候选阈值必须是非空一维序列，预测长度需与标签一致")
     if not np.isfinite(scores).all() or (scores < 0).any() or (scores > 1).any():
@@ -103,9 +118,10 @@ def classification_summary(
         "f1": float(f1_score(y_true, y_pred, zero_division=0)),
     }
     if y_score is not None:
-        if np.asarray(y_score).shape != y_true.shape or np.unique(y_true).size < 2:
+        scores = as_real_values(y_score, "AUC 评分")
+        if scores.shape != y_true.shape or np.unique(y_true).size < 2:
             raise ValueError("AUC 要求一维等长评分且真值包含两个类别")
-        summary["roc_auc"] = float(roc_auc_score(y_true, y_score))
+        summary["roc_auc"] = float(roc_auc_score(y_true, scores))
     return summary
 
 

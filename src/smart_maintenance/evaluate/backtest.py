@@ -74,8 +74,14 @@ def run_backtest(
         raise ValueError("演示罚分必须是非负有限数")
     if not scores.index.is_unique:
         raise ValueError("每辆车只能提供一项期初评分")
-    if history[["vehicle_id", "module"]].isna().any().any():
-        raise ValueError("车辆和模块标识不能为空")
+    for column in ("vehicle_id", "module"):
+        identifiers = history[column]
+        if identifiers.isna().any() or any(
+            isinstance(value, str) and not value.strip() for value in identifiers
+        ):
+            raise ValueError("车辆和模块标识不能为空")
+    if any(not isinstance(s.module, str) or not s.module.strip() for s in schedules):
+        raise ValueError("保养模块名必须是非空字符串")
     schedule_by_module = {s.module: s for s in schedules}
     if len(schedule_by_module) != len(schedules):
         raise ValueError("保养模块不能重复")

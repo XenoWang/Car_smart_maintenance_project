@@ -15,6 +15,7 @@ from typer.testing import CliRunner
 
 from smart_maintenance.cli import app
 from smart_maintenance.data import download
+from smart_maintenance.data.loaders import load_scania_aps
 
 
 @pytest.fixture(autouse=True)
@@ -127,6 +128,42 @@ def test_incomplete_aps_archive_cannot_mix_with_previous_files(tmp_path: Path, m
     assert download.download_all(only=["scania-aps"]) == ["scania-aps"]
     assert previous.read_bytes() == b"class,x\nneg,7\n"
     assert list(directory.iterdir()) == [previous]
+
+
+def test_aps_batch_checks_matching_headers_before_publication(tmp_path: Path, monkeypatch) -> None:
+    folder = tmp_path / "nested/data/scania-aps"
+    folder.mkdir(parents=True)
+    archive = folder / "aps_failure.zip"
+    train = folder / "aps_failure_training_set.csv"
+    test = folder / "aps_failure_test_set.csv"
+    old = {archive: b"interrupted", train: b"class,x\nneg,1\n", test: b"class,x\npos,2\n"}
+    for path, content in old.items():
+        path.write_bytes(content)
+
+    def response(test_body: str):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as payload:
+            payload.writestr(train.name, "license\nclass,x,y\nneg,3,4\n")
+            payload.writestr(test.name, test_body)
+        stream = io.BytesIO(buffer.getvalue())
+        stream.headers = {}
+        return stream
+
+    # 同宽但不同名的传感器不得覆盖任何旧文件。重排列和标签位置后应能正常加载。
+    opener = Mock()
+    opener.open.side_effect = [
+        response("class,x,z\npos,5,6\n"),
+        response('license\n y ,x,"class"\n6,5,pos\n'),
+    ]
+    monkeypatch.setattr(download.urllib.request, "build_opener", lambda *args: opener)
+    assert download.download_all(only=["scania-aps"]) == ["scania-aps"]
+    assert {path: path.read_bytes() for path in folder.iterdir()} == old
+    assert download.download_all(only=["scania-aps"]) == []
+    loaded_train, loaded_test = load_scania_aps(train, test)
+    assert loaded_train.to_dict("records") == [{"class": "neg", "x": 3, "y": 4}]
+    assert loaded_test.to_dict("records") == [{"class": "pos", "x": 5, "y": 6}]
+    assert download.download_all(only=["scania-aps"]) == []
+    assert opener.open.call_count == 2
 
 
 def test_ved_checkout_without_parts_is_not_complete(tmp_path: Path) -> None:

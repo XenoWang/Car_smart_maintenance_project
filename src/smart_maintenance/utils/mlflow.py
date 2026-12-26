@@ -24,6 +24,8 @@ _active = ContextVar("mlflow_active", default=False)
 @contextlib.contextmanager
 def start_run(experiment_name: str, tracking_uri: str, enabled: bool = True) -> Iterator[None]:
     """开启 MLflow run 上下文; 连接失败时降级并告警."""
+    if not isinstance(enabled, bool):
+        raise ValueError("mlflow_enabled 必须为布尔值")
     run = None
     if enabled:
         try:

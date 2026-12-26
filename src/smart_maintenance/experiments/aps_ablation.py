@@ -20,10 +20,10 @@ from smart_maintenance.data.loaders import load_aps_table
 from smart_maintenance.data.preprocessing import binarize_target
 from smart_maintenance.evaluate.metrics import find_cost_optimal_threshold
 from smart_maintenance.experiments.aps_report import (
-    VARIANTS,
     FoldRecords,
     scores,
     summarize,
+    variants_for,
     write_report,
 )
 from smart_maintenance.experiments.aps_store import (
@@ -65,6 +65,7 @@ def _validate_config(cfg: DictConfig) -> None:
         raise ValueError("实验必须使用原始传感器表，从零拟合森林")
     aps_threshold_grid(cfg)
     opt = cfg.ablation
+    variants_for(opt)
     for key in (
         "outer_folds",
         "min_winning_folds",
@@ -175,7 +176,7 @@ def _feature_record(features: BaselineFeatures) -> dict[str, Any]:
     generated = [f"numeric__{name}" for name in features.derived_columns_]
     if features.add_indicator:
         # APS 的数值列均在前，SimpleImputer 只在末尾附加训练时实际生成的标记。
-        generated = features.encoded_columns_[len(features.retained_columns_) :]
+        generated.extend(features.encoded_columns_[len(features.retained_columns_) :])
     return {
         "required_raw": features.input_columns_.tolist(),
         "retained_before_encoding": features.retained_columns_.tolist(),
@@ -213,13 +214,17 @@ def _fit(
     directory: Path,
 ) -> tuple[ClassificationBaseline, dict[str, Any]]:
     """只在内层折外分数上选阈值，随后用当前训练部分重拟合。"""
-    if variant not in VARIANTS or len(inner) != len(frame) or not labels.index.equals(frame.index):
+    if (
+        variant not in variants_for(cfg.ablation)
+        or len(inner) != len(frame)
+        or not labels.index.equals(frame.index)
+    ):
         raise ValueError("实验组、折划分或标签行号不匹配")
     make_estimator = partial(
         build_classifier,
         cfg,
-        add_indicator=variant == "A1",
-        histogram_groups=tuple(cfg.ablation.histogram_groups) if variant == "A2" else (),
+        add_indicator=variant in ("A1", "A3"),
+        histogram_groups=tuple(cfg.ablation.histogram_groups) if variant in ("A2", "A3") else (),
     )
     probabilities = np.full(len(frame), np.nan)
     times = []
@@ -357,10 +362,11 @@ def _fold_records(
 ) -> FoldRecords:
     """先核对所有已完成折，任何一折损坏时都不开始新的拟合。"""
     grid = aps_threshold_grid(cfg)
-    missing = frame.isna().mean(axis=1)
+    raw_missing = frame.isna()
+    missing = raw_missing.mean(axis=1)
     loaded: FoldRecords = {}
     pending = []
-    for name in VARIANTS:
+    for name in variants_for(cfg.ablation):
         for fold in range(1, cfg.ablation.outer_folds + 1):
             directory = run / name / f"fold-{fold:02d}"
             membership = splits[f"inner_{fold}"]
@@ -375,6 +381,7 @@ def _fold_records(
                     missing,
                     grid,
                     cfg.ablation.high_missing_fraction,
+                    raw_missing=raw_missing,
                 )
             else:
                 pending.append((name, fold, directory))
@@ -393,17 +400,19 @@ def _fold_records(
                 missing,
                 grid,
                 cfg.ablation.high_missing_fraction,
+                raw_missing=raw_missing,
                 fresh=True,
             )
     return loaded
 
 
 def _aggregate(cfg: DictConfig, records: FoldRecords) -> dict[str, Any]:
-    if len(records) != len(VARIANTS) * cfg.ablation.outer_folds:
+    variants = variants_for(cfg.ablation)
+    if len(records) != len(variants) * cfg.ablation.outer_folds:
         raise ValueError("比较结果不完整，不允许进入官方复评")
     tables: dict[str, pd.DataFrame] = {}
     results: dict[str, list[dict[str, Any]]] = {}
-    for name in VARIANTS:
+    for name in variants:
         parts = []
         results[name] = []
         for fold in range(1, cfg.ablation.outer_folds + 1):
@@ -440,6 +449,7 @@ def preflight(cfg: DictConfig, resume: Path | None = None) -> dict[str, Any]:
         positives = int(values.sum())
         return {"rows": len(values), "positive": positives, "negative": len(values) - positives}
 
+    variants = variants_for(cfg.ablation)
     folds = []
     for fold in range(1, cfg.ablation.outer_folds + 1):
         valid = splits["outer_fold"] == fold
@@ -448,11 +458,11 @@ def preflight(cfg: DictConfig, resume: Path | None = None) -> dict[str, Any]:
                 "fold": fold,
                 "train": counts(labels[~valid]),
                 "validation": counts(labels[valid]),
-                "completed": [name for name in VARIANTS if (name, fold) in records],
-                "pending": [name for name in VARIANTS if (name, fold) not in records],
+                "completed": [name for name in variants if (name, fold) in records],
+                "pending": [name for name in variants if (name, fold) not in records],
             }
         )
-    tasks = len(folds) * len(VARIANTS)
+    tasks = len(folds) * len(variants)
     per_task = cfg.evaluate.oof_folds + 1
     remaining = (tasks - len(records)) * per_task
     return {
@@ -474,7 +484,7 @@ def preflight(cfg: DictConfig, resume: Path | None = None) -> dict[str, Any]:
 
 
 def compare(cfg: DictConfig, resume: Path | None = None) -> Path:
-    """独立运行三组对照，允许从同一次运行的已完成折恢复。"""
+    """独立运行特征对照，允许从同一协议的已完成折恢复。"""
     run, key, frame, labels, splits = _prepare(cfg, resume)
     print(f"Run: {run}", flush=True)
     with exclusive_run(run):

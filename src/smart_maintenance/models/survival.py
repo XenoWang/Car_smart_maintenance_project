@@ -12,6 +12,7 @@ from sklearn.base import clone
 from sksurv.linear_model import CoxPHSurvivalAnalysis
 from sksurv.util import Surv
 
+from smart_maintenance.evaluate.metrics import as_real_values
 from smart_maintenance.models.registry import BaseModel
 
 
@@ -32,7 +33,8 @@ class SurvivalModel(BaseModel):
 
         Args:
             X: 特征矩阵.
-            y: 结构化数组或表，包含 duration（或 duration_days）和 event 两列。
+            y: 结构化数组或表，包含以天为单位的数值 duration（或 duration_days）和 event。
+               两种时间列同时提供时，逐行数值须一致。
                event=1 表示观察到保养发生, 0 表示删失.
         """
         self._validate_training_rows(X, y)
@@ -41,7 +43,11 @@ class SurvivalModel(BaseModel):
         if "event" not in fields or duration_name not in fields:
             raise ValueError("生存目标必须包含 event 和 duration 或 duration_days")
         events = np.asarray(y["event"])
-        durations = np.asarray(y[duration_name], dtype=float)
+        durations = as_real_values(y[duration_name], "观测时间")
+        if "duration" in fields and "duration_days" in fields:
+            days = as_real_values(y["duration_days"], "观测时间")
+            if not np.array_equal(durations, days):
+                raise ValueError("生存目标的 duration 与 duration_days 不一致")
         if events.ndim != 1 or pd.isna(events).any() or not np.isin(events, [0, 1]).all():
             raise ValueError("event 必须为布尔值或 0/1")
         if durations.ndim != 1 or not np.isfinite(durations).all() or (durations < 0).any():
