@@ -94,6 +94,7 @@ def run_backtest(
     if events["date"].map(lambda value: isinstance(value, Real)).any():
         raise ValueError("事件日期请使用日期对象或日期字符串，不接受无单位数字")
     events["date"] = pd.to_datetime(events["date"], errors="raise")
+    require_real_input(events["is_breakdown"], "故障标记")
     if events["date"].isna().any() or not events["is_breakdown"].isin([0, 1]).all():
         raise ValueError("事件日期不能为空，故障标记必须是 0 或 1")
     require_real_input(events["odometer"], "里程表读数")

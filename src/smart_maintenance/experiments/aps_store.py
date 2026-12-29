@@ -20,7 +20,13 @@ from omegaconf import DictConfig, OmegaConf
 
 from smart_maintenance.data.aps_features import HISTOGRAM_GROUPS, bin_names, derived_names
 from smart_maintenance.evaluate.metrics import find_cost_optimal_threshold
-from smart_maintenance.experiments.aps_distance import DISTANCE_COLUMNS
+from smart_maintenance.experiments.aps_distance import (
+    B3_COLUMNS,
+    DISTANCE_COLUMNS,
+    MIN_SUPPORT,
+    STRATA_QUANTILES,
+    STRATIFY_COLUMN,
+)
 from smart_maintenance.experiments.aps_report import scores
 from smart_maintenance.utils.io import atomic_output, load_json, save_json
 
@@ -40,13 +46,18 @@ def training_path(path: Path, test: Path) -> Path:
     return source
 
 
-def distance_contract(seed: int) -> dict[str, Any]:
-    return {
-        "columns": list(DISTANCE_COLUMNS),
+def distance_contract(seed: int, *, stratified: bool = False) -> dict[str, Any]:
+    contract: dict[str, Any] = {
+        "columns": list(B3_COLUMNS if stratified else DISTANCE_COLUMNS),
         "required_bins": [name for group in HISTOGRAM_GROUPS for name in bin_names(group)],
         "crossfit_folds": 3,
         "random_state": seed,
     }
+    if stratified:
+        contract.update(
+            stratum=STRATIFY_COLUMN, quantiles=list(STRATA_QUANTILES), min_support=MIN_SUPPORT
+        )
+    return contract
 
 
 def digest_file(path: Path) -> str:
@@ -104,10 +115,13 @@ def identity(cfg: DictConfig, train_hash: str, splits: pd.DataFrame) -> dict[str
         name: OmegaConf.to_container(cfg[name], resolve=True)
         for name in ("data", "model", "features", "evaluate", "ablation")
     }
+    protocol = "aps-boost-v1" if cfg.ablation.boost else "aps-nested-v1"
+    if cfg.ablation.get("b2", False):
+        protocol = "aps-distance-v1"
+    if cfg.ablation.get("b3", False):
+        protocol = "aps-stratified-v1"
     return {
-        "protocol": "aps-distance-v1"
-        if cfg.ablation.get("b2", False)
-        else ("aps-boost-v1" if cfg.ablation.boost else "aps-nested-v1"),
+        "protocol": protocol,
         "seed": cfg.seed,
         "config": config,
         "train_sha256": train_hash,
@@ -237,6 +251,14 @@ def boost_parameters(cfg: DictConfig) -> dict[str, Any]:
     }
 
 
+def forest_parameters(cfg: DictConfig) -> dict[str, Any]:
+    """仅检查已由项目固定的参数，避免把库的其他默认值当作跨版本要求。"""
+    return {
+        k: cfg.model[k]
+        for k in ("n_estimators", "max_depth", "n_jobs", "class_weight", "random_state")
+    }
+
+
 def read_fold(
     directory: Path,
     key: str,
@@ -252,6 +274,8 @@ def read_fold(
     missing_threshold: float,
     derived_missing: pd.DataFrame | None,
     boost_params: dict[str, Any] | None,
+    forest_params: dict[str, Any],
+    strata_values: pd.Series | None = None,
     fresh: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """对照原始行号和内层折外概率核验记录，不反序列化历史森林。"""
@@ -267,8 +291,30 @@ def read_fold(
         grid,
         high_missing,
         boost_params,
+        forest_params,
     )
     train = membership > 0
+    if variant == "B3":
+        if strata_values is None or derived_missing is None:
+            raise ValueError("缺少分层或直方图原始信息")
+        values = strata_values[train].to_numpy(dtype=float)
+        observed = np.isfinite(values)
+        edges = np.quantile(values[observed], STRATA_QUANTILES) if observed.any() else np.empty(0)
+        layer = np.searchsorted(edges, values, side="left")
+        outcomes = labels[train].to_numpy()
+        expected = []
+        for group in HISTOGRAM_GROUPS:
+            valid = observed & ~derived_missing.loc[train, f"{group}_ratio_000"].to_numpy()
+            expected.append(
+                [
+                    np.bincount(
+                        layer[valid & (outcomes == label)], minlength=len(STRATA_QUANTILES) + 1
+                    ).tolist()
+                    for label in (0, 1)
+                ]
+            )
+        if info.get("stratum_edges") != edges.tolist() or info.get("local_support") != expected:
+            raise ValueError("B3 分层边界或有效样本数与外层训练部分不符")
     _check_features(
         info["features"], variant, raw_missing, train, missing_threshold, derived_missing
     )
@@ -296,6 +342,7 @@ def read_fold_outputs(
     grid: np.ndarray,
     high_missing: float,
     boost_params: dict[str, Any] | None,
+    forest_params: dict[str, Any],
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """从已核验摘要的折记录重算决策和指标，供恢复与跨版本归档分析共用。"""
     info = load_json(directory / "fold.json")
@@ -307,20 +354,27 @@ def read_fold_outputs(
         raise ValueError("折记录的组别或折号不匹配")
     if len(info["inner_features"]) != membership[train].nunique():
         raise ValueError("内层特征记录与折数不一致")
-    if variant in ("B0", "B1", "B2"):
+    if variant in ("B0", "B1", "B2", "B3"):
         devices = [info["fit_device"], *info["inner_fit_devices"]]
         if (
-            info["native_missing"] is not (variant in ("B1", "B2"))
+            info["native_missing"] is not (variant in ("B1", "B2", "B3"))
             or boost_params is None
             or digest_object(info.get("boost_fit_params")) != digest_object(boost_params)
             or len(devices) != len(info["inner_features"]) + 1
             or any(device.split(":")[0] != boost_params["device"] for device in devices)
         ):
             raise ValueError("提升树训练设备、参数或缺失处理方式不符")
-        if variant == "B2" and info.get("distance_features") != distance_contract(
-            boost_params["random_state"]
+        if variant in ("B2", "B3") and info.get("distance_features") != distance_contract(
+            boost_params["random_state"], stratified=variant == "B3"
         ):
-            raise ValueError("B2 分布距离特征与交叉拟合协议不一致")
+            raise ValueError("分布距离特征与交叉拟合协议不一致")
+    else:
+        saved = info.get("forest_fit_params")
+        if not isinstance(saved, dict) or any(
+            k not in saved or digest_object(saved[k]) != digest_object(value)
+            for k, value in forest_params.items()
+        ):
+            raise ValueError("随机森林参数与冻结配置不一致")
     if not (
         info["train_rows"] == int(train.sum())
         and info["roundtrip"] is True
@@ -348,7 +402,7 @@ def read_fold_outputs(
         raise ValueError("折预测与已冻结划分、标签或阈值不一致")
     if scores(table, high_missing) != info["metrics"]:
         raise ValueError("外层折指标与逐行预测不一致")
-    if boost_params is not None and variant in ("A2", "B0", "B1", "B2"):
+    if boost_params is not None and variant in ("A2", "B0", "B1", "B2", "B3"):
         # 仅在内存保留已验真的内层记录。限误报阈值不接触外层标签。
         info["_inner_oof"] = inner
     return table, info

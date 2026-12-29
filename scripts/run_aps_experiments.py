@@ -23,6 +23,10 @@ def main(argv: list[str] | None = None) -> None:
     misses.add_argument("--reference-run", required=True, type=Path)
     misses.add_argument("--boost-run", required=True, type=Path)
     misses.add_argument("--b2-run", type=Path, help="追加核对 B2 对已固定困难样本的检出情况")
+    misses.add_argument("--b3-run", type=Path, help="追加核对 B3 对已固定困难样本的检出情况")
+    misses.add_argument(
+        "--neighbors", action="store_true", help="仅用训练表分析历史困难样本的折外邻域"
+    )
     misses.add_argument(
         "--profile", action="store_true", help="核对训练表并分析共同漏报的折外直方图形状"
     )
@@ -37,6 +41,7 @@ def main(argv: list[str] | None = None) -> None:
         command.add_argument("--include-a3", action="store_true", help="启用含 A3 的四组实验协议")
     for command in (check, development):
         mode = command.add_mutually_exclusive_group()
+        mode.add_argument("--b3", action="store_true", help="比较 A0、A2、B1、B2、B3 分层多原型")
         mode.add_argument(
             "--b2", action="store_true", help="训练集对照 A0、A2、B1 和交叉拟合距离特征 B2"
         )
@@ -49,7 +54,7 @@ def main(argv: list[str] | None = None) -> None:
         from smart_maintenance.experiments.aps_diagnostics import compare_misses
 
         train_path = test_path = None
-        if args.profile:
+        if args.profile or args.neighbors:
             from smart_maintenance.experiments.aps_ablation import load_experiment_config
 
             data = load_experiment_config(ROOT).data
@@ -63,6 +68,8 @@ def main(argv: list[str] | None = None) -> None:
                     train_path=train_path,
                     test_path=test_path,
                     b2_run=args.b2_run,
+                    b3_run=args.b3_run,
+                    neighbors=args.neighbors,
                 ),
                 ensure_ascii=False,
                 indent=2,
@@ -89,17 +96,20 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.include_a3:
         cfg.ablation.include_a3 = True
-    if getattr(args, "b2", False):
+    if getattr(args, "b2", False) or getattr(args, "b3", False):
         from omegaconf import open_dict
 
         with open_dict(cfg.ablation):
-            cfg.ablation.b2 = True
+            if args.b3:
+                cfg.ablation.b3 = True
+            else:
+                cfg.ablation.b2 = True
         cfg.ablation.boost = True
     if getattr(args, "boost", False):
         cfg.ablation.boost = True
     if getattr(args, "device", None):
         if not cfg.ablation.boost:
-            parser.error("--device 仅用于 --boost 或 --b2")
+            parser.error("--device 仅用于 --boost、--b2 或 --b3")
         cfg.ablation.boost_device = args.device
     if args.action == "preflight":
         print(json.dumps(preflight(cfg, args.resume), ensure_ascii=False, indent=2))

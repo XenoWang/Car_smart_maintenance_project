@@ -70,6 +70,22 @@ def test_prepare_binary_dataset(vehicle_df: pd.DataFrame) -> None:
     assert X.isna().sum().sum() == 0  # 中位数填充后无缺失
 
 
+def test_binary_matrix_cannot_silently_retain_excluded_cost() -> None:
+    # 费用完全揭示目标。字符串按字符展开后会误删单字母特征 M，并留下真实费用。
+    raw = pd.DataFrame(
+        {"M": [2, 4, 6], "Maintenance_Cost": [0, 500, 0], "label": [0, 1, 0]},
+        index=[9, 2, 5],
+    )
+    for invalid in ("Maintenance_Cost", "", [" Maintenance_Cost"], [None]):
+        with pytest.raises(ValueError, match="drop_columns"):
+            prepare_binary_dataset(raw, "label", drop_columns=invalid)
+    for columns in (["Maintenance_Cost"], ("Maintenance_Cost", "optional")):
+        matrix, labels = prepare_binary_dataset(raw, "label", drop_columns=columns)
+        assert matrix.columns.tolist() == ["M"]
+        assert matrix["M"].to_dict() == {9: 2, 2: 4, 5: 6}
+        assert labels.to_dict() == {9: 0, 2: 1, 5: 0}
+
+
 def test_category_boundaries_do_not_create_the_same_column() -> None:
     # 直接用下划线拼接时，a 和 a_b 两列都可能生成 a_b_c。
     raw = pd.DataFrame({"a": ["b_c", "other", "b_c"], "a_b": ["other", "c", "c"]})

@@ -11,6 +11,7 @@ from omegaconf import OmegaConf
 
 from smart_maintenance.data.loaders import load_aps_table
 from smart_maintenance.data.preprocessing import binarize_target
+from smart_maintenance.experiments.aps_neighbors import neighborhood_rows
 from smart_maintenance.experiments.aps_report import (
     error_counts,
     joint_predictions,
@@ -24,6 +25,7 @@ from smart_maintenance.experiments.aps_store import (
     boost_parameters,
     digest_file,
     digest_object,
+    forest_parameters,
     read_fold_outputs,
     training_path,
     verify,
@@ -92,6 +94,7 @@ def _read_predictions(
                 grid,
                 opts.high_missing_fraction,
                 params,
+                forest_parameters(cfg),
             )
             folds.append(table)
             results[arm].append(info)
@@ -128,6 +131,7 @@ def _shape_profile(
     limited: pd.Series,
     joint: pd.Series,
     cutoff: pd.Series,
+    neighbors: bool = False,
 ) -> dict[str, Any]:
     # 使用调用方指定的本地训练路径，绝不按旧清单内来自其他环境的路径打开文件。
     if digest_file(path) != expected_hash:
@@ -163,13 +167,17 @@ def _shape_profile(
         for column in ("emd_margin", "chi2_margin", "observed", "score"):
             values = group[column].dropna()
             stats[category][f"median_{column}"] = float(values.median()) if len(values) else None
-    return {
+    result: dict[str, Any] = {
         "groups": stats,
         "rows": profile.loc[shared]
         .astype(object)
         .where(profile.loc[shared].notna(), None)
         .to_dict("records"),
     }
+    if neighbors:
+        ids = trial.loc[shared & ~limited, "row_id"].tolist()
+        result["neighbors"] = neighborhood_rows(frame, labels, trial["fold"], ids)
+    return result
 
 
 def _compare_distance(
@@ -178,40 +186,46 @@ def _compare_distance(
     original: dict[str, pd.DataFrame],
     prior_joint: pd.Series,
     hard: pd.Series,
+    *,
+    b3: bool = False,
 ) -> dict[str, Any]:
-    manifest, trials, report = _read_predictions(directory.resolve(), ("A0", "A2", "B1", "B2"))
+    candidates = ("B1", "B2", "B3") if b3 else ("B1", "B2")
+    manifest, trials, report = _read_predictions(directory.resolve(), ("A0", "A2", *candidates))
     if any(manifest[key] != prior[key] for key in ("train_sha256", "splits_sha256")):
-        raise ValueError("B2 的训练表或划分不一致")
+        raise ValueError("分布距离实验的训练表或划分不一致")
     for arm in ("A0", "A2"):
         if not original[arm].equals(trials[arm]):
-            raise ValueError(f"B2 的 {arm} 对照未复现")
+            raise ValueError(f"分布距离实验的 {arm} 对照未复现")
     reference = trials["A2"]
     positive = reference["label"].eq(1)
     baseline = reference["prediction"].eq(1)
     groups = report["groups"]
     paired = {
-        name: joint_predictions(trials[name], groups[name]["limited"]) for name in ("B1", "B2")
+        name: joint_predictions(trials[name], groups[name]["limited"])
+        for name in candidates
+        if groups[name]["limited"]["feasible"]
     }
-    b1_hit = paired["B1"]["prediction"].eq(1)
+    b1_hit = paired["B1"]["prediction"].eq(1) if "B1" in paired else None
     result: dict[str, Any] = {
         "run_id": manifest["run_id"],
         "cohort_ids": reference.loc[hard, "row_id"].tolist(),
         "b1_scores_reproduced": original["B1"].equals(trials["B1"]),
-        "b1_decisions_changed": int((b1_hit != prior_joint).sum()),
+        "b1_decisions_changed": int((b1_hit != prior_joint).sum()) if b1_hit is not None else None,
+        "unavailable": [name for name in candidates if name not in paired],
         "outcomes": {},
     }
     # 先锁定历史子集，再按行号回看候选，绝不在本轮重新筛选困难样本。
-    for name, table in paired.items():
+    for name in candidates:
+        table = trials[name]
         grid = trials[name]["prediction"].eq(1)
-        limits = {
-            i: item["threshold"] for i, item in enumerate(groups[name]["limited"]["folds"], 1)
-        }
-        limited = table["probability"].ge(table["fold"].map(limits))
-        for mode, hit in (
-            ("grid", grid),
-            ("limited", limited),
-            ("joint", table["prediction"].eq(1)),
-        ):
+        decisions = {"grid": grid}
+        if name in paired:
+            limits = {
+                i: item["threshold"] for i, item in enumerate(groups[name]["limited"]["folds"], 1)
+            }
+            decisions["limited"] = table["probability"].ge(table["fold"].map(limits))
+            decisions["joint"] = paired[name]["prediction"].eq(1)
+        for mode, hit in decisions.items():
             counts = error_counts(table.assign(prediction=hit.astype(int)))
             result["outcomes"][f"{name}_{mode}"] = {
                 **counts,
@@ -220,8 +234,12 @@ def _compare_distance(
                 "recovered_ids": table.loc[hard & hit, "row_id"].tolist(),
                 "remaining_ids": table.loc[hard & ~hit, "row_id"].tolist(),
                 "new_misses_vs_a2": int((positive & baseline & ~hit).sum()),
-                "new_misses_vs_b1_joint": int((positive & b1_hit & ~hit).sum()),
-                "corrected_misses_vs_b1_joint": int((positive & ~b1_hit & hit).sum()),
+                "new_misses_vs_b1_joint": int((positive & b1_hit & ~hit).sum())
+                if b1_hit is not None
+                else None,
+                "corrected_misses_vs_b1_joint": int((positive & ~b1_hit & hit).sum())
+                if b1_hit is not None
+                else None,
             }
     return result
 
@@ -233,7 +251,11 @@ def compare_misses(
     train_path: Path | None = None,
     test_path: Path | None = None,
     b2_run: Path | None = None,
+    b3_run: Path | None = None,
+    neighbors: bool = False,
 ) -> dict[str, Any]:
+    if neighbors and train_path is None:
+        raise ValueError("邻域诊断需要本地训练表")
     old, controls, _ = _read_predictions(reference_run.resolve(), ("A0", "A1", "A2", "A3"))
     new, trials, summary = _read_predictions(boost_run.resolve(), ("A0", "A2", "B0", "B1"))
     if any(old[key] != new[key] for key in ("train_sha256", "splits_sha256")):
@@ -314,8 +336,11 @@ def compare_misses(
             trial["probability"].ge(limits),
             joint,
             cutoff,
+            neighbors,
         )
+    hard = common & trial["probability"].lt(limits)
     if b2_run is not None:
-        hard = common & trial["probability"].lt(limits)
         result["b2"] = _compare_distance(b2_run, new, trials, joint, hard)
+    if b3_run is not None:
+        result["b3"] = _compare_distance(b3_run, new, trials, joint, hard, b3=True)
     return result

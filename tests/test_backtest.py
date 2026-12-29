@@ -111,6 +111,25 @@ def test_odometer_accepts_numeric_text_without_coercing_time_or_complex_values(
             run_backtest(events.assign(odometer=invalid), schedules, scores, policy)
 
 
+def test_backtest_rejects_complex_and_masked_breakdown_flags(policy: PolicyConfig) -> None:
+    events = pd.DataFrame(
+        {
+            "vehicle_id": "v",
+            "module": "example",
+            "date": ["2026-01-01", "2026-02-01"],
+            "odometer": [0, 10000],
+            "is_breakdown": [False, True],
+        }
+    )
+    schedules = (ModuleSchedule("example", 10000, 12),)
+    scores = pd.Series({"v": 0.5})
+    # 首次提前保养 10 分，恰好到期的故障 500 分。
+    assert run_backtest(events, schedules, scores, policy).cost_base == 510
+    for flags in ([0j, 1 + 0j], pd.Series([0, pd.NA], dtype="Int64")):
+        with pytest.raises(ValueError, match="故障标记"):
+            run_backtest(events.assign(is_breakdown=flags), schedules, scores, policy)
+
+
 def test_duplicate_columns_and_unrepresentable_penalties_are_rejected(policy: PolicyConfig) -> None:
     events = pd.DataFrame({
         "vehicle_id": ["v", "v"], "module": "example",

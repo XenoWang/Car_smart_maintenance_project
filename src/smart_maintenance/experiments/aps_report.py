@@ -28,6 +28,11 @@ def variants_for(options: DictConfig) -> tuple[str, ...]:
     b2 = options.get("b2", False)
     if not isinstance(b2, bool) or (b2 and not boost):
         raise ValueError("b2 只能在提升树协议中启用，须使用布尔值")
+    b3 = options.get("b3", False)
+    if not isinstance(b3, bool) or (b3 and (b2 or not boost)):
+        raise ValueError("b3 必须为布尔值，且只用于独立分层提升树协议")
+    if b3:
+        return ("A0", "A2", "B1", "B2", "B3")
     if b2:
         return ("A0", "A2", "B1", "B2")
     if boost:
@@ -189,8 +194,13 @@ def _distance_summary(
     tables: dict[str, pd.DataFrame], groups: dict[str, Any], options: DictConfig, seed: int
 ) -> None:
     joint = {}
-    for arm in ("B1", "B2"):
+    for arm in ("B1", "B2", "B3"):
+        if arm not in groups:
+            continue
         group = groups[arm]
+        if not group["limited"]["feasible"]:
+            group["joint"] = {"feasible": False, "within_limits": False}
+            continue
         decisions = joint_predictions(tables[arm], group["limited"])
         joint[arm] = decisions
         folds = [
@@ -211,10 +221,13 @@ def _distance_summary(
             "against_a2": pair,
             "within_limits": ok,
         }
-    change = paired_comparison(joint["B1"], joint["B2"], options, seed)
-    if not groups["B2"]["joint"]["within_limits"] and change["status"] == "eligible":
-        change["status"] = "over_budget"
-    groups["B2"]["joint"]["against_b1"] = change
+        for reference in ("B1", "B2"):
+            if reference == arm or reference not in joint:
+                continue
+            change = paired_comparison(joint[reference], decisions, options, seed)
+            if not ok and change["status"] == "eligible":
+                change["status"] = "over_budget"
+            group["joint"][f"against_{reference.lower()}"] = change
 
 
 def summarize(
@@ -270,7 +283,7 @@ def summarize(
                     sorted(set(base["features"]["selected"]) - set(trial["features"]["selected"]))
                 )
             paired["baseline_features_removed_by_fold"] = lost_columns
-            if name in ("B0", "B1", "B2"):
+            if name in ("B0", "B1", "B2", "B3"):
                 for base_fold, trial_fold in zip(results["A0"], folds, strict=True):
                     if (
                         base_fold["features"] != trial_fold["features"]
@@ -287,7 +300,7 @@ def summarize(
                 groups[name]["limited"] = _limited_comparison(
                     tables["A2"], table, results["A2"], folds, options, seed
                 )
-                if name == "B2":
+                if name in ("B2", "B3"):
                     counts = [len(row["distance_features"]["columns"]) for row in folds]
                     groups[name]["added_generated"] = counts
                     groups[name]["added_selected"] = counts
@@ -301,8 +314,9 @@ def summarize(
         _distance_summary(tables, groups, options, seed)
         eligible = [
             name
-            for name in ("B1", "B2")
-            if groups[name]["joint"]["against_a2"]["status"] == "eligible"
+            for name in variants
+            if "joint" in groups[name]
+            and groups[name]["joint"].get("against_a2", {}).get("status") == "eligible"
         ]
         eligible.sort(
             key=lambda name: (groups[name]["joint"]["cost"], groups[name]["joint"]["fn"], name)
@@ -391,21 +405,38 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
 
     original = summary["groups"]
     distance = "B2" in original
-    groups = {name: {**data, **data.get("joint", {})} for name, data in original.items()}
+    unavailable = [
+        name for name, data in original.items() if not data.get("joint", {}).get("feasible", True)
+    ]
+    groups = {
+        name: {**data, **data.get("joint", {})}
+        for name, data in original.items()
+        if name not in unavailable
+    }
     variants = tuple(groups)
-    boost = "B1" in groups
-    candidates = ("B1", "B2") if distance else ("B0", "B1")
+    boost = "B1" in original
+    candidates = tuple(name for name in original if name.startswith("B"))
+    comparable = tuple(name for name in candidates if name in groups)
     baseline = "A2" if distance else "A0"
     lines = [
-        "# APS 分布距离对照 · B1 与 B2 采用共同报警" if distance else "# APS 训练集嵌套交叉验证",
+        "# APS 分层多原型对照 · 共同报警"
+        if "B3" in original
+        else (
+            "# APS 分布距离对照 · B1 与 B2 采用共同报警" if distance else "# APS 训练集嵌套交叉验证"
+        ),
         "",
         f"主比较建议保留或进一步验证 **{summary['recommended']}**。未读取官方测试集，未切换默认模型。",
-        f"{len(variants)} 组均完成 {summary['outer_folds']} 折，每组覆盖 {groups['A0']['rows']} 条训练样本。"
+        f"{len(original)} 组均完成 {summary['outer_folds']} 折，每组覆盖 {groups['A0']['rows']} 条训练样本。"
         "已核验逐行预测、阈值和折指标。完整报告须与同目录的 `complete.json` 一同使用。",
         "",
         "| 组别 | FP | FN | 总分 | 每万条 | 精确率 | 召回率 | AP | ROC-AUC | 阈值标准差 |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
+    if unavailable:
+        lines[4:4] = [
+            f"以下实验组没有可行的限误报阈值，不参与共同报警排名或绘图：{'、'.join(unavailable)}。",
+            "",
+        ]
     for name, group in groups.items():
         lines.append(
             f"| {name} | {group['fp']} | {group['fn']} | {group['cost']} | "
@@ -456,16 +487,24 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
             f"直方图衍生列数为 {trial['selected_histograms']}。至少一折须同时保留两类新增特征。",
         ]
     if distance:
-        pair = groups["B2"]["against_b1"]
-        low, high = pair["paired_cost_interval"]
+        for name, ref in (("B2", "B1"), ("B3", "B1"), ("B3", "B2")):
+            if name not in groups or ref not in groups:
+                continue
+            pair = groups[name][f"against_{ref.lower()}"]
+            low, high = pair["paired_cost_interval"]
+            lines += [
+                "",
+                f"## {name} 与 {ref} 共同报警对比",
+                "",
+                f"{name} 相对 {ref} 的误报差为 {pair['fp_delta']:+d}，漏报差为 {pair['fn_delta']:+d}，"
+                f"成本差为 {pair['cost_delta']:+d}，配对区间为 [{low:.2f}, {high:.2f}]。",
+                f"在同一批正例中，{name} 纠正了 {ref} 的 {pair['corrected_fn']} 条漏报，"
+                f"又新增 {pair['introduced_fn']} 条漏报。正式验收的两项上限仍以 A2 为准。",
+            ]
+    if "B3" in original:
         lines += [
             "",
-            "## B2 与 B1 共同报警对比",
-            "",
-            f"B2 相对 B1 的误报差为 {pair['fp_delta']:+d}，漏报差为 {pair['fn_delta']:+d}，"
-            f"成本差为 {pair['cost_delta']:+d}，配对区间为 [{low:.2f}, {high:.2f}]。",
-            f"在同一批正例中，B2 纠正了 B1 的 {pair['corrected_fn']} 条漏报，"
-            f"又新增 {pair['introduced_fn']} 条漏报。正式验收的两项上限仍以 A2 为准。",
+            "B3 保留 B2 的全局距离，再增加 28 列同层距离。按训练部分 aa_000 的中位数和第 95 百分位分层，有效支持不足 5 条则回退至同类全局原型。",
         ]
     if boost:
         lines += [
@@ -473,7 +512,7 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
             "## 提升树与 A2 误报上限",
             "",
             (
-                "B2 在 B1 的相同原始列上额外输入 28 列交叉拟合距离。两组均以成本与限误报门槛中的较高者判正。新增数为输入列数，不代表树一定使用该列。"
+                "B2 在 B1 的相同原始列上额外输入 28 列交叉拟合距离。各提升树组均以成本与限误报门槛中的较高者判正。新增数为输入列数，不代表树一定使用该列。"
                 if distance
                 else "B0 用训练折中位数填补，B1 将相同入选列的缺失交给树处理。主比较沿用固定成本网格。"
             ),
@@ -489,7 +528,7 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
         for arm in candidates:
             rules = [("原成本", original[arm]), ("限误报", original[arm]["limited"])]
             if distance:
-                rules.append(("共同报警", groups[arm]))
+                rules.append(("共同报警", original[arm]["joint"]))
             for rule, stats in rules:
                 if not stats.get("feasible", True):
                     lines.append(f"| {arm} | {rule} | — | — | — | 无可行阈值 |")
@@ -504,7 +543,7 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
             "|---|---:|---:|---:|---:|---:|---:|",
         ]
         for arm in candidates:
-            limited = groups[arm]["limited"]
+            limited = original[arm]["limited"]
             if limited["feasible"]:
                 for fold, item in enumerate(limited["folds"], 1):
                     lines.append(
@@ -535,7 +574,7 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
         "no_added_features": "新增特征均被筛除",
         "incomplete_combination": "没有一折同时保留两类特征",
     }
-    for name in candidates if distance else variants[1:]:
+    for name in comparable if distance else variants[1:]:
         comparison = groups[name]["against_a2" if distance else "comparison"]
         pct = comparison["cost_delta_pct"]
         change = "无定义" if pct is None else f"{pct:+.2f}%"
@@ -556,7 +595,7 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
         "| 组别 | 纠正漏报 | 新增漏报 | 纠正误报 | 新增误报 |",
         "|---|---:|---:|---:|---:|",
     ]
-    for name in candidates if distance else variants[1:]:
+    for name in comparable if distance else variants[1:]:
         pair = groups[name]["against_a2" if distance else "comparison"]
         lines.append(
             f"| {name} | {pair['corrected_fn']} | {pair['introduced_fn']} | "

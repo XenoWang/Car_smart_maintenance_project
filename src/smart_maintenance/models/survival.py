@@ -12,7 +12,7 @@ from sklearn.base import clone
 from sksurv.linear_model import CoxPHSurvivalAnalysis
 from sksurv.util import Surv
 
-from smart_maintenance.evaluate.metrics import as_real_values
+from smart_maintenance.evaluate.metrics import as_real_values, require_real_input
 from smart_maintenance.models.registry import BaseModel
 
 
@@ -42,7 +42,7 @@ class SurvivalModel(BaseModel):
         duration_name = "duration" if "duration" in fields else "duration_days"
         if "event" not in fields or duration_name not in fields:
             raise ValueError("生存目标必须包含 event 和 duration 或 duration_days")
-        events = np.asarray(y["event"])
+        events = require_real_input(y["event"], "event")
         durations = as_real_values(y[duration_name], "观测时间")
         if "duration" in fields and "duration_days" in fields:
             days = as_real_values(y["duration_days"], "观测时间")

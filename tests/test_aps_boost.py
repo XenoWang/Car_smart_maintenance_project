@@ -18,7 +18,7 @@ from smart_maintenance.experiments import aps_ablation as experiment
 from smart_maintenance.experiments import aps_joint
 from smart_maintenance.experiments.aps_budget import choose_budget_threshold
 from smart_maintenance.experiments.aps_diagnostics import compare_misses
-from smart_maintenance.experiments.aps_report import _limited_comparison
+from smart_maintenance.experiments.aps_report import _limited_comparison, summarize, write_report
 from smart_maintenance.models.baseline import BaselineFeatures
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -315,6 +315,146 @@ def _check_b2(entry, cfg, reference, run, monkeypatch, original, capsys):
             experiment.preflight(armed, current)
 
 
+def test_infeasible_joint_does_not_erase_other_results(tmp_path, monkeypatch):
+    monkeypatch.setenv("MPLCONFIGDIR", str(tmp_path / "mpl"))
+    opts = OmegaConf.create(
+        {
+            "boost": True,
+            "b3": True,
+            "outer_folds": 2,
+            "expected_train_rows": 4,
+            "min_winning_folds": 2,
+            "confidence": 0.95,
+            "bootstrap_samples": 100,
+            "high_missing_fraction": 0.1,
+        }
+    )
+    tables, results, records = {}, {}, {}
+    for name in ("A0", "A2", "B1", "B2", "B3"):
+        table = pd.DataFrame(
+            {
+                "row_id": range(4),
+                "fold": [1, 1, 2, 2],
+                "label": [0, 1, 0, 1],
+                "prediction": [0, 1, 0, 1],
+                "threshold": 0.5,
+                "probability": [0.2, 0.9, 0.2, 0.9],
+                "missing_fraction": 0.0,
+            }
+        )
+        tables[name] = table
+        results[name] = []
+        for fold in (1, 2):
+            # A2 预算为零，B2 的负例分数恰好为 1，合法阈值无法排除它。
+            inner = pd.DataFrame(
+                {
+                    "row_id": [0, 1],
+                    "inner_fold": [1, 2],
+                    "label": [0, 1],
+                    "probability": [1.0 if name == "B2" else 0.2, 0.9],
+                }
+            )
+            info = {
+                "threshold": 0.5,
+                "roundtrip": True,
+                "fit_seconds": 1.0,
+                "model_bytes": 10,
+                "peak_traced_bytes": 10,
+                "features": {"selected": ["x"], "generated": [], "selected_added": []},
+                "inner_features": [],
+                "metrics": {
+                    "cost": 0,
+                    "average_precision": 1.0,
+                    "recall": 1.0,
+                    "precision": 1.0,
+                    "fp": 0,
+                },
+                "_inner_oof": inner,
+                "distance_features": {"columns": ["d"]},
+            }
+            results[name].append(info)
+            records[name, fold] = (table[table.fold == fold], info)
+    summary = summarize(tables, results, opts, 42)
+    bad = summary["groups"]["B2"]
+    assert not bad["joint"]["feasible"] and "cost" not in bad["joint"]
+    assert "B2" not in summary["eligible"]
+    assert summary["groups"]["B3"]["joint"]["cost"] == 0
+    assert "against_b2" not in summary["groups"]["B3"]["joint"]
+    write_report(tmp_path, summary, records)
+    assert "| B2 | 共同报警 | — | — | — | 无可行阈值 |" in (tmp_path / "report.md").read_text(
+        encoding="utf-8"
+    )
+
+
+def _check_b3(entry, cfg, reference, run, monkeypatch, original, capsys):
+    armed = cfg.copy()
+    root = Path(cfg.ablation.output_dir)
+    prior = set(root.iterdir())
+    fits = []
+
+    def track(self, X, y, **kwargs):
+        fits.append(X.shape[1])
+        if X.shape[1] == 57:
+            np.testing.assert_array_equal(np.asarray(X)[:, 1:], np.zeros((len(X), 56)))
+        return original(self, X, y, **kwargs)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(experiment, "load_experiment_config", lambda root: armed)
+        scope.setattr(XGBClassifier, "fit", track)
+        capsys.readouterr()
+        entry(["preflight", "--b3"])
+        plan = json.loads(capsys.readouterr().out)
+        assert plan["total_fits"] == 30 and plan["folds"][0]["pending"] == [
+            "A0",
+            "A2",
+            "B1",
+            "B2",
+            "B3",
+        ]
+        entry(["compare", "--b3"])
+        (current,) = set(root.iterdir()) - prior
+        assert experiment.compare(armed, current) == current
+        assert fits == [1] * 6 + [29] * 6 + [57] * 6
+        assert experiment.preflight(armed, current)["completed_variant_folds"] == 10
+        summary = json.loads((current / "summary.json").read_bytes())
+        candidate = summary["groups"]["B3"]
+        assert candidate["added_selected"] == [56, 56]
+        assert candidate["joint"]["against_b1"]["cost_delta"] == 0
+        assert candidate["joint"]["against_b2"]["cost_delta"] == 0
+        assert "B3 与 B2" in (current / "report.md").read_text(encoding="utf-8")
+        capsys.readouterr()
+        entry(
+            [
+                "misses",
+                "--reference-run",
+                str(reference),
+                "--boost-run",
+                str(run),
+                "--b3-run",
+                str(current),
+                "--neighbors",
+            ]
+        )
+        analysis = json.loads(capsys.readouterr().out)
+        assert "neighbors" in analysis["shape_profile"]
+        assert analysis["b3"]["b1_scores_reproduced"]
+        assert analysis["b3"]["outcomes"]["B3_joint"] == analysis["b3"]["outcomes"]["B1_joint"]
+        assert not Path(cfg.data.test_path).exists()
+        folder = current / "B3/fold-01"
+        book = folder / "fold.json"
+        info = json.loads(book.read_bytes())
+        assert info["stratum_edges"] == [42, 42]
+        assert info["local_support"] == [[[40, 0, 0], [10, 0, 0]]] * 7
+        info["local_support"][0][1][0] += 1
+        book.write_text(json.dumps(info), encoding="utf-8")
+        marker = folder / "complete.json"
+        seal = json.loads(marker.read_bytes())
+        seal["files"]["fold.json"] = hashlib.sha256(book.read_bytes()).hexdigest()
+        marker.write_text(json.dumps(seal), encoding="utf-8")
+        with pytest.raises(ValueError, match="有效样本数"):
+            experiment.preflight(armed, current)
+
+
 def test_boost_fold_weights_and_reproducible_miss_report(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("SM_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("MPLCONFIGDIR", str(tmp_path / "mpl"))
@@ -325,7 +465,7 @@ def test_boost_fold_weights_and_reproducible_miss_report(tmp_path, monkeypatch, 
     cfg.model.n_jobs = 1
     cfg.ablation.expected_train_rows = 100
     cfg.ablation.expected_train_positives = 20
-    cfg.ablation.expected_features = 71
+    cfg.ablation.expected_features = 72
     cfg.ablation.expected_test_rows = 4
     cfg.ablation.outer_folds = cfg.ablation.min_winning_folds = 2
     cfg.evaluate.oof_folds = 2
@@ -336,6 +476,7 @@ def test_boost_fold_weights_and_reproducible_miss_report(tmp_path, monkeypatch, 
     positive = np.arange(100) % 5 == 0
     data = pd.DataFrame({"class": np.where(positive, "pos", "neg"), "signal": positive.astype(int)})
     data.loc[0, "signal"] = 0
+    data["aa_000"] = 42  # 固定分层字段，不增加可区分类别的信号。
     for prefix in ("ag", "ay", "az", "ba", "cn", "cs", "ee"):
         for index in range(10):
             data[f"{prefix}_{index:03d}"] = 1
@@ -391,6 +532,7 @@ def test_boost_fold_weights_and_reproducible_miss_report(tmp_path, monkeypatch, 
     )
     _reject_inconsistent_archives(cfg, reference, run)
     _check_b2(entry, cfg, reference, run, monkeypatch, original, capsys)
+    _check_b3(entry, cfg, reference, run, monkeypatch, original, capsys)
     alias = path.parent / "copy.csv"
     alias.hardlink_to(path)
     with pytest.raises(ValueError, match="官方测试"):

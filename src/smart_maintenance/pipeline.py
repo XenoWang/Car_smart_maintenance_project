@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
-from collections.abc import Sequence
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
@@ -20,7 +19,7 @@ from sklearn.model_selection import StratifiedKFold, cross_val_predict, train_te
 from sklearn.pipeline import Pipeline
 
 from smart_maintenance.data.loaders import LOGISTICS_TARGET, VEHICLE_TARGET, load_dataset
-from smart_maintenance.data.preprocessing import binarize_target
+from smart_maintenance.data.preprocessing import binarize_target, validated_drop_columns
 from smart_maintenance.evaluate.metrics import decision_threshold, find_cost_optimal_threshold
 from smart_maintenance.models.baseline import BaselineFeatures, ClassificationBaseline
 from smart_maintenance.recommend.policy import (
@@ -143,13 +142,7 @@ def build_classifier(
 
 def run(cfg: DictConfig) -> dict[str, Any]:
     root = _experiment_dir(cfg)
-    excluded = cfg.data.drop_columns
-    if (
-        not isinstance(excluded, Sequence)
-        or isinstance(excluded, (str, bytes))
-        or any(not isinstance(name, str) or not name or name.strip() != name for name in excluded)
-    ):
-        raise ValueError("drop_columns 必须是非空字段名组成的列表，可用空列表表示不排除")
+    excluded = validated_drop_columns(cfg.data.drop_columns)
     if not isinstance(cfg.experiment.mlflow_enabled, bool):
         raise ValueError("mlflow_enabled 必须为布尔值")
     if cfg.experiment.resume:

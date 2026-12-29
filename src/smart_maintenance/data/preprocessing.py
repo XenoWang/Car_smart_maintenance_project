@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from math import isfinite
 from numbers import Real
 
@@ -97,6 +98,17 @@ def build_model_matrix(
     return numeric
 
 
+def validated_drop_columns(columns: object) -> list[str]:
+    """规范排除列输入，防止单个字段名被展开成字符后静默失效。"""
+    if (
+        not isinstance(columns, Sequence)
+        or isinstance(columns, (str, bytes))
+        or any(not isinstance(name, str) or not name or name.strip() != name for name in columns)
+    ):
+        raise ValueError("drop_columns 必须是非空字段名组成的列表，可用空列表表示不排除")
+    return list(columns)
+
+
 def prepare_binary_dataset(
     df: pd.DataFrame,
     target: str,
@@ -108,8 +120,9 @@ def prepare_binary_dataset(
     Returns:
         (X, y): X 为数值+one-hot 的建模矩阵, y 为 0/1 目标.
     """
+    excluded = validated_drop_columns(drop_columns)
     y = binarize_target(df[target])
-    X = drop_high_missing(df.drop(columns=[target, *drop_columns], errors="ignore"), missing_threshold)
+    X = drop_high_missing(df.drop(columns=[target, *excluded], errors="ignore"), missing_threshold)
     numeric_cols = X.select_dtypes(include=[np.number]).columns.tolist()
     categorical_cols = X.select_dtypes(exclude=[np.number]).columns.tolist()
     X = build_model_matrix(X, numeric_cols, categorical_cols)

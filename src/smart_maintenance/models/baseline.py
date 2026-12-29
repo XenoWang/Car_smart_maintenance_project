@@ -53,6 +53,11 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
         if len(absent):
             raise ValueError(f"缺少分类输入字段: {list(absent)}")
         frame = X.loc[:, columns].copy()
+        # 按训练时的分列契约处理单条预测。全部为 pd.NA 的数值列可能被推断成 object。
+        for name, dtype in frame.dtypes.items():
+            if name not in categories and dtype.kind in "OcMm":
+                raw = require_real_input(frame[name], "分类数值输入")
+                frame[name] = np.where(pd.isna(raw), np.nan, raw).astype(float)
         for col in categories:
             if escape:
                 frame[col] = category_values(frame[col])
@@ -65,6 +70,11 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
             raise ValueError("分类输入包含重名字段")
         if isinstance(y, pd.Series) and not X.index.equals(y.index):
             raise ValueError("分类标签索引必须与训练样本一致")
+        target = require_real_input(y, "分类标签")
+        if target.ndim != 1 or not target.size or len(target) != len(X):
+            raise ValueError("分类标签必须是与样本等长的非空一维序列")
+        if pd.isna(target).any() or not np.isin(target, [0, 1]).all():
+            raise ValueError("分类标签必须为 0 或 1")
         if not 0 <= self.missing_threshold <= 1:
             raise ValueError("缺失率阈值必须在 [0, 1] 内")
         raw = X.columns
@@ -77,8 +87,17 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
         columns = X.columns[(missing <= self.missing_threshold) & (missing < 1)]
         if not len(columns):
             raise ValueError("训练折经过筛选后没有可用特征")
-        numeric = X.loc[:, columns].select_dtypes(include="number").columns
-        numeric_mask = columns.isin(numeric)
+        retained = X.loc[:, columns]
+        numeric_mask = columns.isin(retained.select_dtypes(include="number").columns)
+        for i, (name, dtype) in enumerate(retained.dtypes.items()):
+            if pd.api.types.is_object_dtype(dtype):
+                numeric_mask[i] = pd.api.types.infer_dtype(retained[name], skipna=True) in {
+                    "integer",
+                    "floating",
+                    "mixed-integer-float",
+                    "decimal",
+                }
+        numeric = columns[numeric_mask]
         categories = columns[~numeric_mask].tolist()
         if self.native_missing and (categories or self.add_indicator or derived):
             raise ValueError("原生缺失对照只接受原始数值字段")
@@ -113,7 +132,7 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
                     keep[len(numeric) + offset] = False
             encoded = encoded.iloc[:, keep]
         # cross_val_predict 传入按训练折行顺序排列的数组，相关性计算按索引对齐。
-        labels = pd.Series(np.asarray(y), index=X.index)
+        labels = pd.Series(target, index=X.index)
         selected = selected_columns(encoded, labels, self.corr_threshold, self.min_variance)
         if not selected:
             raise ValueError("训练折经过筛选后没有可用特征")

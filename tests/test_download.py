@@ -376,6 +376,50 @@ def test_conflicting_ved_volumes_leave_all_weeks_untouched(
     assert {p.name: p.read_bytes() for p in dynamic.iterdir()} == old
 
 
+def test_ved_directory_in_second_volume_blocks_all_replacements(tmp_path: Path) -> None:
+    data = tmp_path / "VED/Data"
+    _write_overlapping_weeks(data, b"week-A")
+    dynamic = data.parent / "DynamicData"
+    conflict = dynamic / "VED_2_week.csv"
+    conflict.mkdir(parents=True)
+    (conflict / "notes.txt").write_bytes(b"keep")
+    first = dynamic / "VED_1_week.csv"
+    first.write_bytes(b"old")
+    # 后卷的目标已是目录，不能先更新第一卷或写出两卷共有的周表。
+    with pytest.raises(ValueError, match="冲突"):
+        download.extract_ved(data)
+    assert first.read_bytes() == b"old"
+    assert (conflict / "notes.txt").read_bytes() == b"keep"
+    assert set(dynamic.iterdir()) == {first, conflict}
+
+
+def test_ved_without_crc_repairs_equal_length_corruption(tmp_path: Path, monkeypatch) -> None:
+    data = tmp_path / "VED/Data"
+    _write_overlapping_weeks(data, b"week-A")
+    dynamic = data.parent / "DynamicData"
+    dynamic.mkdir()
+    # 第一卷独有的周表和真实内容等长。仅隐藏目录中的校验码，保留真实解压。
+    (dynamic / "VED_1_week.csv").write_bytes(b"part-X")
+    metadata = py7zr.SevenZipFile.list
+
+    def without_crc(archive):
+        return [
+            SimpleNamespace(
+                filename=item.filename,
+                uncompressed=item.uncompressed,
+                is_directory=item.is_directory,
+                crc32=None,
+            )
+            for item in metadata(archive)
+        ]
+
+    monkeypatch.setattr(py7zr.SevenZipFile, "list", without_crc)
+    download.extract_ved(data)
+    assert (dynamic / "VED_1_week.csv").read_bytes() == b"part-1"
+    assert (dynamic / "VED_2_week.csv").read_bytes() == b"part-2"
+    assert (dynamic / "VED_3_week.csv").read_bytes() == b"week-A"
+
+
 def test_identical_ved_week_is_shared_without_losing_either_volume(tmp_path: Path) -> None:
     data = tmp_path / "VED/Data"
     _write_overlapping_weeks(data, b"week-A")

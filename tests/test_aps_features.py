@@ -67,6 +67,29 @@ def test_histogram_rejects_invalid_inputs() -> None:
             histogram_features(raw.assign(cn_008=value))
 
 
+def test_single_object_missing_bin_propagates_before_median_imputation() -> None:
+    data = histograms()
+    probe = data.loc[[19]].astype(object)
+    probe.at[19, "ag_000"] = pd.NA
+    result = histogram_features(probe)
+    assert pd.isna(result.at[19, "ag_sum"]) and pd.isna(result.at[19, "ag_ratio_001"])
+    assert result.at[19, "ay_sum"] == 4
+    transformer = BaselineFeatures(0.5, 0, 1, histogram_groups=GROUPS).fit(
+        data, np.array([0, 0, 1, 1, 0, 1])
+    )
+    # 有效整组总量为 0、2、4、8。部分缺箱应填训练中位数 3。
+    assert transformer.transform(probe).at[19, "numeric__ag_sum"] == 3
+    assert probe.at[19, "ag_000"] is pd.NA
+
+
+@pytest.mark.parametrize("invalid", [1 + 0j, pd.Timestamp("2026-01-01"), pd.Timedelta(days=1)])
+def test_bins_reject_lossy_values_before_converting_to_floats(invalid) -> None:
+    probe = histograms().loc[[19]].astype(object)
+    probe.at[19, "cn_002"] = invalid
+    with pytest.raises(ValueError, match="实数"):
+        histogram_features(probe)
+
+
 def test_a1_indicator_is_fitted_only_on_retained_training_columns() -> None:
     data = pd.DataFrame(
         {

@@ -21,7 +21,12 @@ from smart_maintenance.data.aps_features import HISTOGRAM_GROUPS, histogram_feat
 from smart_maintenance.data.loaders import load_aps_table
 from smart_maintenance.data.preprocessing import binarize_target
 from smart_maintenance.evaluate.metrics import find_cost_optimal_threshold
-from smart_maintenance.experiments.aps_distance import DISTANCE_COLUMNS, DistanceFeatures
+from smart_maintenance.experiments.aps_distance import (
+    B3_COLUMNS,
+    DISTANCE_COLUMNS,
+    STRATIFY_COLUMN,
+    DistanceFeatures,
+)
 from smart_maintenance.experiments.aps_report import (
     FoldRecords,
     scores,
@@ -35,6 +40,7 @@ from smart_maintenance.experiments.aps_store import (
     digest_file,
     distance_contract,
     exclusive_run,
+    forest_parameters,
     identity,
     new_directory,
     open_run,
@@ -177,6 +183,15 @@ def _plan(cfg: DictConfig) -> tuple[pd.DataFrame, pd.Series, pd.DataFrame, dict[
     if int(labels.sum()) != opt.expected_train_positives or digest_file(path) != fingerprint:
         raise ValueError("训练正例数不符或读取期间训练文件已变化")
     splits = split_plan(labels, opt.outer_folds, cfg.evaluate.oof_folds, cfg.seed)
+    if opt.get("b3", False) and STRATIFY_COLUMN not in frame:
+        raise ValueError(f"B3 缺少分层字段 {STRATIFY_COLUMN}")
+    if "B2" in variants_for(opt):
+        # 每次内层拟合仍要为距离特征独立交叉拟合三折。
+        for fold in range(1, opt.outer_folds + 1):
+            inner = splits[f"inner_{fold}"]
+            sizes = inner[inner > 0].value_counts()
+            if sizes.sum() - sizes.max() < 3:
+                raise ValueError("距离特征内层训练样本不足三折交叉拟合")
     return frame, labels, splits, identity(cfg, fingerprint, splits)
 
 
@@ -226,7 +241,7 @@ def _process_peak() -> int | None:
 def _train_estimator(
     cfg: DictConfig, variant: str, frame: pd.DataFrame, labels: pd.Series
 ) -> tuple[Pipeline, dict[str, Any]]:
-    if variant not in ("B0", "B1", "B2"):
+    if variant not in ("B0", "B1", "B2", "B3"):
         estimator = build_classifier(
             cfg,
             add_indicator=variant in ("A1", "A3"),
@@ -248,21 +263,32 @@ def _train_estimator(
         cfg.data.missing_threshold,
         cfg.features.min_variance,
         cfg.features.corr_threshold,
-        native_missing=variant in ("B1", "B2"),
+        native_missing=variant in ("B1", "B2", "B3"),
     )
     features: BaselineFeatures | FeatureUnion = raw
-    if variant == "B2":
+    if variant in ("B2", "B3"):
         # FeatureUnion 在 fit 阶段调用各自的 fit_transform，推理时只调用 transform。
-        distances = DistanceFeatures(n_splits=3, random_state=cfg.model.random_state)
+        distances = DistanceFeatures(
+            n_splits=3, random_state=cfg.model.random_state, stratified=variant == "B3"
+        )
         features = FeatureUnion([("raw", raw), ("distances", distances)])
     estimator = Pipeline([("features", features), ("boost", classifier)])
     weights = compute_sample_weight("balanced", labels)
     estimator.fit(frame, labels, boost__sample_weight=weights)
     booster = classifier.get_booster()
-    if variant == "B2" and booster.num_features() != len(raw.selected_columns_) + len(
-        DISTANCE_COLUMNS
-    ):
-        raise ValueError("B2 原始列与分布距离列未完整进入模型")
+    extra: dict[str, Any] = {}
+    if variant in ("B2", "B3"):
+        expected = B3_COLUMNS if variant == "B3" else DISTANCE_COLUMNS
+        fitted = estimator.named_steps["features"].named_transformers
+        if booster.num_features() != len(fitted["raw"].selected_columns_) + len(expected):
+            raise ValueError(f"{variant} 原始列与分布距离列未完整进入模型")
+        extra["distance_features"] = distance_contract(
+            cfg.model.random_state, stratified=variant == "B3"
+        )
+        if variant == "B3":
+            transform = fitted["distances"]
+            extra["stratum_edges"] = transform.stratum_edges_.tolist()
+            extra["local_support"] = transform.local_support_.tolist()
     actual = json.loads(booster.save_config())["learner"]["generic_param"]["device"]
     if (
         actual.split(":")[0] != params["device"]
@@ -274,12 +300,8 @@ def _train_estimator(
     return estimator, {
         "boost_fit_params": params,
         "fit_device": actual,
-        "native_missing": variant in ("B1", "B2"),
-        **(
-            {"distance_features": distance_contract(cfg.model.random_state)}
-            if variant == "B2"
-            else {}
-        ),
+        "native_missing": variant in ("B1", "B2", "B3"),
+        **extra,
     }
 
 
@@ -437,6 +459,8 @@ def _fold_records(
     )
     loaded: FoldRecords = {}
     boost_params = boost_parameters(cfg) if cfg.ablation.boost else None
+    forest_params = forest_parameters(cfg)
+    strata_values = frame[STRATIFY_COLUMN] if cfg.ablation.get("b3", False) else None
     pending = []
     for name in variants_for(cfg.ablation):
         for fold in range(1, cfg.ablation.outer_folds + 1):
@@ -457,6 +481,8 @@ def _fold_records(
                     missing_threshold=cfg.data.missing_threshold,
                     derived_missing=derived_missing,
                     boost_params=boost_params,
+                    forest_params=forest_params,
+                    strata_values=strata_values,
                 )
             else:
                 pending.append((name, fold, directory))
@@ -464,7 +490,9 @@ def _fold_records(
     if boost_params is not None:
         for fold in range(1, cfg.ablation.outer_folds + 1):
             completed = [
-                loaded[name, fold][1] for name in ("A0", "B0", "B1", "B2") if (name, fold) in loaded
+                loaded[name, fold][1]
+                for name in ("A0", "B0", "B1", "B2", "B3")
+                if (name, fold) in loaded
             ]
             for info in completed[1:]:
                 if any(
@@ -490,6 +518,8 @@ def _fold_records(
                 missing_threshold=cfg.data.missing_threshold,
                 derived_missing=derived_missing,
                 boost_params=boost_params,
+                forest_params=forest_params,
+                strata_values=strata_values,
                 fresh=True,
             )
     return loaded

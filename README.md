@@ -141,6 +141,21 @@ python -X utf8 scripts/run_aps_experiments.py misses --reference-run "历史四�
 
 主报告对 B1、B2 使用共同报警，即在每折取成本门槛与限误报门槛的较大值。两组分别与同表 A2 比较误报和漏报，另报 B2 相对 B1 的配对变化。`summary.json` 中 `groups.B2.joint` 保存主结果，`limited` 保存限误报结果，组的顶层指标及逐折模型仍对应原成本门槛。查看历史困难样本时，`misses` 先按旧归档固定名单，再核对训练表、分折、对照复现和 B1 漂移。该名单不参与模型拟合、门槛选择或自动发布。该实验不打开官方测试表。
 
+### B3 分层多原型与困难样本邻域
+
+```powershell
+python -X utf8 scripts/run_aps_experiments.py preflight --b3 --device cuda
+python -X utf8 scripts/run_aps_experiments.py compare --b3 --device cuda
+python -X utf8 scripts/run_aps_experiments.py preflight --b3 --device cuda --resume "B3 运行目录"
+python -X utf8 scripts/run_aps_experiments.py misses --reference-run "历史四组目录" --boost-run "历史提升树目录" --b3-run "B3 运行目录" --neighbors
+```
+
+`--b3` 单独运行 A0、A2、B1、B2、B3 五组。B3 保留 B2 的 28 个全局距离，再增加 28 个同层距离。每次构造原型只使用相应训练部分，按匿名字段 `aa_000` 的中位数与第 95 百分位划分三层，边界相等时归低侧。每层每组每类至少需要 5 条有效记录，否则回退到同一训练部分的全局原型。分层值缺失时同样回退。训练行的分层边界及原型都经三折交叉拟合，不使用本折记录。外层模型的边界与各组有效数量保存在 `fold.json`，恢复时重新核对。
+
+主比较沿用共同报警，见 `groups.B3.joint`。分别核对同表 A2 误报和漏报上限，并报告相对 B1、B2 的逐条错误变化。若某组在任一折无可行阈值，保留该组原成本结果，明确标出共同报警不可用，不参与共同报警排名或绘图。
+
+`--neighbors` 对上轮限误报规则仍漏掉的固定样本做只读诊断，不参与训练。邻居仅取其他外层折。原始字段按训练部分的经验分位数比较，只用双方都有记录的非常量列，至少覆盖一半有效列。形状距离采用至少四组共同可用直方图的平均搬运距离。每路返回前 20 条邻居、前 20 和 100 条中的正例数、最近正例名次及同分情况。候选不足时不补齐，距离相同时按原始行号排序。两路距离的绝对值不可直接比较。
+
 ### B1 共同报警复评
 
 仅在另获官方复评授权后执行 `python -X utf8 scripts/run_aps_experiments.py joint-review --boost-run "提升树运行目录" --device cuda --official`。设备须与原对照一致。程序先核验历史运行，再仅用完整训练表、相同内层划分重训 A2 和 B1。共同报警取 B1 成本网格阈值与按 A2 预算所得阈值的较大值。若无可行阈值，评估前停止。

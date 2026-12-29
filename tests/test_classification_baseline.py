@@ -371,6 +371,37 @@ def test_reject_single_class_in_internal_holdout(tmp_path: Path) -> None:
     assert not (tmp_path / "artifacts").exists()
 
 
+@pytest.mark.parametrize("indicator", [False, True])
+def test_median_pipeline_treats_object_number_and_single_na_as_numeric(indicator) -> None:
+    # 整列包含数字和 pd.NA。缺测应填充数值中位数 3，不能将这些数字独热编码。
+    data = pd.DataFrame({"sensor": [1, 3, pd.NA, 7]}, dtype=object)
+    features = BaselineFeatures(0.5, 0, 1, add_indicator=indicator).fit(
+        data, np.array([0, 1, 0, 1])
+    )
+    probe = pd.DataFrame({"sensor": [pd.NA]}, index=[17], dtype=object)
+    result = features.transform(probe)
+    assert result.index.tolist() == [17]
+    assert result.to_numpy().tolist() == ([[3, 1]] if indicator else [[3]])
+    assert probe.at[17, "sensor"] is pd.NA
+
+
+def test_invalid_supervised_labels_preserve_the_previous_numeric_contract() -> None:
+    data = pd.DataFrame({"sensor": [1.0, 2.0, 4.0, 8.0]})
+    labels = np.array([0, 1, 0, 1])
+    features = BaselineFeatures(0.5, 0, 1).fit(data, labels)
+    for invalid in (
+        np.ma.array(labels, mask=[True, False, False, False]),
+        labels.astype(complex),
+        labels[:, None],
+        np.array([0, 1, 2, 1]),
+    ):
+        with pytest.raises(ValueError, match="分类标签"):
+            features.fit(data.rename(columns={"sensor": "replacement"}), invalid)
+        # 不合法的重训不得覆盖原始列名或中位数。
+        probe = pd.DataFrame({"sensor": [pd.NA]}, dtype=object)
+        assert features.transform(probe)["numeric__sensor"].tolist() == [3.0]
+
+
 def test_failed_refit_keeps_the_last_valid_feature_contract() -> None:
     # 5 和 20 是列标识，去掉全空列后 20 对应位置 0。
     data = pd.DataFrame({5: [np.nan] * 4, 20: [2.0, 4.0, 6.0, 8.0]})

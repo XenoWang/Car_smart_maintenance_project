@@ -14,7 +14,7 @@ import joblib
 import numpy as np
 import pandas as pd
 import pytest
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 
 from smart_maintenance.experiments import aps_ablation as experiment
 from smart_maintenance.experiments.aps_report import paired_comparison, scores, summarize
@@ -230,6 +230,28 @@ def test_preflight_rejects_invalid_workload_and_histogram_collision(cfg: DictCon
     assert not Path(cfg.ablation.output_dir).exists()
 
 
+def test_preflight_rejects_tiny_nested_partitions_and_missing_stratum(cfg: DictConfig) -> None:
+    cfg.ablation.boost = True
+    cfg.ablation.expected_train_rows = 8
+    cfg.ablation.expected_train_positives = 4
+    cfg.ablation.outer_folds = cfg.ablation.min_winning_folds = cfg.evaluate.oof_folds = 2
+    _samples(8).to_csv(cfg.data.train_path, index=False, na_rep="na")
+    with open_dict(cfg.ablation):
+        cfg.ablation.b2 = True
+        cfg.ablation.b3 = False
+    # 原始数据两类各有 4 行，但内层训练仅有 2 行，无法交叉拟合三折原型。
+    with pytest.raises(ValueError, match="三折"):
+        experiment.preflight(cfg)
+    cfg.ablation.b2 = False
+    cfg.ablation.b3 = True
+    with pytest.raises(ValueError, match="aa_000"):
+        experiment.preflight(cfg)
+    cfg.ablation.b2 = True
+    with pytest.raises(ValueError, match="b3"):
+        experiment.preflight(cfg)
+    assert not Path(cfg.ablation.output_dir).exists()
+
+
 def _check_archived_folds_before_refit(run: Path, cfg: DictConfig) -> None:
     # 模拟前一折中断和靠后的折记录内部矛盾。文件摘要同时更新，单验摘要会漏检。
     later = run / "A2/fold-05"
@@ -238,6 +260,8 @@ def _check_archived_folds_before_refit(run: Path, cfg: DictConfig) -> None:
     for field, reason in (
         ("inner_cost", "内层折外概率"),
         ("metrics", "外层折指标"),
+        ("forest_fit_params", "森林参数"),
+        ("missing_depth", "森林参数"),
         ("selected_added", "入选特征"),
         ("inner_features", "内层特征"),
         ("missing_histogram", "生成记录"),
@@ -256,6 +280,10 @@ def _check_archived_folds_before_refit(run: Path, cfg: DictConfig) -> None:
                 record = json.loads(original)
                 if field == "metrics":
                     record["metrics"]["cost"] = -1
+                elif field == "forest_fit_params":
+                    record["forest_fit_params"]["n_estimators"] += 1
+                elif field == "missing_depth":
+                    del record["forest_fit_params"]["max_depth"]
                 elif field == "selected_added":
                     # A2 所有分箱均为常数，不能把从未生成的特征当作入选列。
                     record["features"]["selected_added"] = ["numeric__imaginary"]

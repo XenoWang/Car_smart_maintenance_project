@@ -16,11 +16,12 @@ import subprocess
 import urllib.request
 import zipfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from io import TextIOWrapper
 from itertools import chain
 from pathlib import Path, PureWindowsPath
+from stat import S_ISREG
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
@@ -352,6 +353,18 @@ def _matches_member(path: Path, size: int, crc: int | None) -> bool:
     return checksum == crc
 
 
+def _check_week_targets(directory: Path, names: Iterable[str]) -> None:
+    """整批排除目录、链接等冲突，避免后卷失败时仅更新了前卷。"""
+    for name in names:
+        target = directory / name
+        try:
+            mode = target.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not S_ISREG(mode):
+            raise ValueError(f"VED 周表目标冲突，已有路径不是普通文件: {name}")
+
+
 def extract_ved(data_dir: Path | None = None) -> None:
     """解压 VED 动态数据分卷 7z 到 data/VED/DynamicData/ (约 2.8GB)."""
     data_dir = Path(data_dir) if data_dir else _data_dir() / "VED" / "Data"
@@ -392,12 +405,13 @@ def extract_ved(data_dir: Path | None = None) -> None:
             volumes.append((archive, weeks))
 
         out_dir.mkdir(parents=True, exist_ok=True)
+        _check_week_targets(out_dir, seen)
         staged: dict[str, Path] = {}
         for archive, weeks in volumes:
             targets = [
                 name
                 for name, metadata in weeks.items()
-                if name in shared or not _matches_member(out_dir / name, *metadata)
+                if name in shared or metadata[1] is None or not _matches_member(out_dir / name, *metadata)
             ]
             if not targets:
                 continue
@@ -414,9 +428,15 @@ def extract_ved(data_dir: Path | None = None) -> None:
                     staged[name] = source
 
         # 任何分卷不完整或内容冲突时都还没有替换旧周表。
+        _check_week_targets(out_dir, seen)
         for name, source in staged.items():
             target = out_dir / name
-            if name in shared and target.is_file() and filecmp.cmp(source, target, shallow=False):
+            # 没有 CRC 时，等长不足以证明缓存可复用。
+            if (
+                (name in shared or seen[name][1] is None)
+                and target.is_file()
+                and filecmp.cmp(source, target, shallow=False)
+            ):
                 continue
             source.replace(target)
 

@@ -233,6 +233,24 @@ def test_survival_requires_unambiguous_numeric_days_and_preserves_refit_state() 
         assert model.expected_time_to_service(data).tolist() == [4.0] * 3
 
 
+def test_survival_event_mask_and_complex_values_cannot_replace_model() -> None:
+    data = pd.DataFrame({"signal": [0.0, 1.0, 2.0]})
+    labels = np.array(
+        [(4, 1), (8, 0), (12, 0)], dtype=[("duration", float), ("event", int)]
+    )
+    model = SurvivalModel().fit(data, labels)
+    # 事件的底层数值都是合法的 0 或 1，掩码和复数类型不允许被静默丢弃。
+    masked = np.ma.array(labels, mask=[(False, True), (False, False), (False, False)])
+    complex_events = pd.DataFrame(
+        {"duration": [1, 2, 3], "event": [1 + 0j, 0j, 0j]}
+    )
+    for invalid in (masked, complex_events):
+        with pytest.raises(ValueError, match="event"):
+            model.fit(data.rename(columns={"signal": "replacement"}), invalid)
+        # 唯一事件在第 4 天，失效重训不能改写原来的输入和积分上限。
+        assert model.expected_time_to_service(data).tolist() == [4.0] * 3
+
+
 def test_failed_cox_refit_preserves_fitted_schema_and_time_grid() -> None:
     data = pd.DataFrame({"age": [0.0, 1.0, 2.0]})
     labels = pd.DataFrame({"duration": [4, 8, 12], "event": [1, 0, 0]})

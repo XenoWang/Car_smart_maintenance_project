@@ -5,6 +5,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from smart_maintenance.evaluate.metrics import require_real_input
+
 HISTOGRAM_GROUPS = ("ag", "ay", "az", "ba", "cn", "cs", "ee")
 
 
@@ -28,7 +30,11 @@ def histogram_features(
         missing = [name for name in names if name not in frame.columns]
         if missing:
             raise ValueError(f"缺少 APS 直方图字段 {missing}")
-        bins = frame[names].to_numpy(dtype=np.float64, na_value=np.nan)
+        # 混合 object 分箱须在转浮点之前处理 pd.NA，避免把缺测当零。
+        raw = require_real_input(frame[names], f"直方图 {group} 计数")
+        if raw.dtype.kind == "O":
+            raw = np.where(pd.isna(raw), np.nan, raw)
+        bins = raw.astype(np.float64, copy=False)
         if np.isinf(bins).any() or (bins < 0).any():
             raise ValueError(f"APS 直方图 {group} 存在无穷值或负计数")
         with np.errstate(over="raise"):
