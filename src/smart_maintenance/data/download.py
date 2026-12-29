@@ -128,6 +128,21 @@ def _check_binary_labels(labels: set[str]) -> None:
     binarize_target(numeric if numeric.notna().all() else values)
 
 
+def _duplicate_aps_split(archive: zipfile.ZipFile) -> bool:
+    """仅在解压长度和 CRC 一致时逐块比较，防止相同划分覆盖已有数据。"""
+    try:
+        train, test = (archive.getinfo(name) for name in APS_FILES)
+    except KeyError:
+        return False
+    if (train.file_size, train.CRC) != (test.file_size, test.CRC):
+        return False
+    with archive.open(train) as left, archive.open(test) as right:
+        while block := left.read(1 << 20):
+            if block != right.read(len(block)):
+                return False
+        return not right.read(1)
+
+
 def _valid_download(path: Path, required: tuple[str, ...] = ()) -> bool:
     if not path.is_file() or not path.stat().st_size:
         return False
@@ -139,7 +154,11 @@ def _valid_download(path: Path, required: tuple[str, ...] = ()) -> bool:
             names = {f.filename for f in files if f.file_size}
             if not files or len({f.filename for f in files}) != len(files):
                 return False
-            if not names.issuperset(required) or archive.testzip() is not None:
+            if (
+                not names.issuperset(required)
+                or _duplicate_aps_split(archive)
+                or archive.testzip() is not None
+            ):
                 return False
             aps_columns: set[str] | None = None
             for name in required:
@@ -198,6 +217,8 @@ def download_file(
 def unzip_file(zip_path: Path, dest_dir: Path) -> None:
     print(f"  [unzip] {zip_path.name} -> {dest_dir.name}/")
     with zipfile.ZipFile(zip_path) as zf:
+        if _duplicate_aps_split(zf):
+            raise ValueError("APS 训练表和测试表内容完全相同，拒绝解压")
         targets: dict[Path, zipfile.ZipInfo] = {}
         root = dest_dir.resolve()
         archive_path = zip_path.resolve()

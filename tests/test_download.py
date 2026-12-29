@@ -166,6 +166,47 @@ def test_aps_batch_checks_matching_headers_before_publication(tmp_path: Path, mo
     assert opener.open.call_count == 2
 
 
+def test_identical_aps_splits_never_replace_existing_data(tmp_path: Path, monkeypatch) -> None:
+    folder = tmp_path / "nested/data/scania-aps"
+    folder.mkdir(parents=True)
+    archive = folder / "aps_failure.zip"
+    train = folder / "aps_failure_training_set.csv"
+    test = folder / "aps_failure_test_set.csv"
+
+    def package(first: bytes, second: bytes) -> bytes:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as payload:
+            payload.writestr(train.name, first)
+            payload.writestr(test.name, second)
+        return buffer.getvalue()
+
+    # 两表各自有完整表头和两类样本。内容相同仍须在解压及下载替换前拒绝。
+    first = b"class,x\nneg,1\npos,2\n"
+    second = b"class,x\nneg,3\npos,4\n"
+    old = {archive: package(first, first), train: b"class,x\nneg,7\n", test: b"class,x\npos,9\n"}
+    for path, body in old.items():
+        path.write_bytes(body)
+    with pytest.raises(ValueError, match="完全相同"):
+        download.unzip_file(archive, folder)
+    assert {path: path.read_bytes() for path in folder.iterdir()} == old
+
+    valid = package(first, second)
+    responses = [io.BytesIO(package(second, second)), io.BytesIO(valid)]
+    for response in responses:
+        response.headers = {}
+    opener = Mock()
+    opener.open.side_effect = responses
+    monkeypatch.setattr(download.urllib.request, "build_opener", lambda *args: opener)
+    assert download.download_all(only=["scania-aps"]) == ["scania-aps"]
+    assert {path: path.read_bytes() for path in folder.iterdir()} == old
+    # 等长但内容不同的表可发布，并可在第二次请求时复用。
+    assert download.download_all(only=["scania-aps"]) == []
+    assert archive.read_bytes() == valid
+    assert train.read_bytes() == first and test.read_bytes() == second
+    assert download.download_all(only=["scania-aps"]) == []
+    assert opener.open.call_count == 2
+
+
 @pytest.mark.parametrize("bad_part", ["train", "test"])
 def test_aps_invalid_later_label_cannot_be_reused_or_published(
     tmp_path: Path, monkeypatch, bad_part: str

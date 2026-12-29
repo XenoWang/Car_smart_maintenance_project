@@ -36,6 +36,13 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
         self.histogram_groups = histogram_groups
         self.native_missing = native_missing
 
+    def __setstate__(self, state: dict[str, object]) -> None:
+        # 旧产物反序列化不会调用构造器，补齐新增参数供 get_params、克隆及重拟合使用。
+        state.setdefault("add_indicator", False)
+        state.setdefault("histogram_groups", ())
+        state.setdefault("native_missing", False)
+        super().__setstate__(state)
+
     @staticmethod
     def _inputs(
         X: pd.DataFrame, columns: pd.Index, categories: list[str], escape: bool
@@ -138,7 +145,8 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
         )
         if getattr(self, "native_missing_", False):
             # 筛选仍基于训练折中位数矩阵。仅在选列完成后把缺失交还给树处理。
-            numeric = frame.astype(float).add_prefix("numeric__")
+            # _inputs 已按训练时的原始列重排。整数列名的编码名由列位置决定。
+            numeric = frame.astype(float).set_axis(self.encoded_columns_, axis="columns")
             return numeric.loc[:, self.selected_columns_]
         return self.encoder_.transform(frame).loc[:, self.selected_columns_]
 

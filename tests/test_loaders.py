@@ -129,6 +129,24 @@ def test_ved_temperature_aliases_agree_or_fill_gaps_on_both_paths(tmp_path: Path
         load_ved_dynamic(tmp_path)
 
 
+@pytest.mark.parametrize("field", ["Engine RPM[RPM]", "Outside Air Temperature[DegC]"])
+def test_ved_rejects_duplicate_raw_signals_before_alias_merge(field: str) -> None:
+    raw = pd.DataFrame(
+        {
+            "VehId": 1,
+            "Trip": 1,
+            "Timestamp(ms)": [0, 200],
+            "Vehicle Speed[km/h]": 60,
+            "Engine RPM[RPM]": 900,
+            "Absolute Load[%]": 30,
+            "OAT[DegC]": 0,
+            "Outside Air Temperature[DegC]": 0,
+        }
+    )
+    with pytest.raises(ValueError, match="重名"):
+        ved_trip_samples(pd.concat([raw, raw[[field]]], axis=1))
+
+
 def test_ved_week_limit_is_numeric(tmp_path: Path) -> None:
     header = "VehId,Trip,Timestamp(ms),Vehicle Speed[km/h],Engine RPM[RPM],Absolute Load[%],OAT[DegC]\n"
     for week in [10, 2, 1]:

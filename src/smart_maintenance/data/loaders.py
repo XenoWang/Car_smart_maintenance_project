@@ -187,6 +187,8 @@ def load_cmapss(dir_path: str | Path, subset: str = "FD001") -> dict[str, pd.Dat
 
 def _ved_temperature(frame: pd.DataFrame) -> pd.DataFrame:
     """合并两种摄氏温度列名，只允许缺失互补或相同读数。"""
+    if not frame.columns.is_unique:
+        raise ValueError("VED 原始数据包含重名列")
     column, alias = "OAT[DegC]", "Outside Air Temperature[DegC]"
     if alias not in frame:
         return frame

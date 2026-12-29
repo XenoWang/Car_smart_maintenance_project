@@ -7,14 +7,22 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from omegaconf import OmegaConf
 
+from smart_maintenance.data.loaders import load_aps_table
+from smart_maintenance.data.preprocessing import binarize_target
+from smart_maintenance.experiments.aps_report import error_counts, summarize, variants_for
+from smart_maintenance.experiments.aps_shapes import shape_diagnostics
 from smart_maintenance.experiments.aps_store import (
     FOLD_FILES,
     REPORT_FILES,
+    boost_parameters,
     digest_file,
     digest_object,
+    read_fold_outputs,
     verify,
 )
+from smart_maintenance.pipeline import aps_threshold_grid
 from smart_maintenance.utils.io import load_json
 
 
@@ -32,25 +40,119 @@ def _read_predictions(
     summary = load_json(directory / "summary.json")
     if set(summary["groups"]) != set(arms):
         raise ValueError("必须分别提供已完成的 A3 和提升树对照归档")
-    opts = manifest["config"]["ablation"]
-    tables = {}
+    cfg = OmegaConf.create(manifest["config"])
+    opts = cfg.ablation
+    if variants_for(opts) != arms:
+        raise ValueError("归档配置与声明的实验组不符")
+    splits = pd.read_csv(directory / "splits.csv")
+    if not np.array_equal(splits["row_id"], np.arange(opts.expected_train_rows)):
+        raise ValueError("划分中的训练行号不完整")
+    grid = aps_threshold_grid(cfg)
+    params = boost_parameters(cfg) if "B1" in arms else None
+    # 历史运行不能加载当前版本模型。以 A0 的全部留出记录为行级参照，
+    # 再用每个内层文件的标签和冻结划分交叉核对。
+    outer = range(1, opts.outer_folds + 1)
+    reference = []
+    for fold in outer:
+        source = directory / "A0" / f"fold-{fold:02d}"
+        verify(source, key, FOLD_FILES)
+        reference.append(pd.read_csv(source / "predictions.csv", float_precision="round_trip"))
+    rows = pd.concat(reference, ignore_index=True).sort_values("row_id").reset_index(drop=True)
+    if not np.array_equal(rows["row_id"], splits["row_id"]) or not np.array_equal(
+        rows["fold"], splits["outer_fold"]
+    ):
+        raise ValueError("预测表行号或折号与冻结划分不一致")
+    tables: dict[str, pd.DataFrame] = {}
+    results: dict[str, list[dict[str, Any]]] = {}
     for arm in arms:
         folds = []
-        for fold in range(1, opts["outer_folds"] + 1):
+        results[arm] = []
+        for fold in outer:
             source = directory / arm / f"fold-{fold:02d}"
-            verify(source, key, FOLD_FILES)
-            rows = pd.read_csv(source / "predictions.csv", float_precision="round_trip")
-            if not rows["fold"].eq(fold).all():
-                raise ValueError("预测表与外层折号不符")
-            folds.append(rows)
-        table = pd.concat(folds, ignore_index=True).sort_values("row_id").reset_index(drop=True)
-        if not np.array_equal(table["row_id"], np.arange(opts["expected_train_rows"])):
-            raise ValueError("预测表行号缺失或重复")
-        tables[arm] = table
-    return manifest, tables, summary
+            if arm != "A0":
+                verify(source, key, FOLD_FILES)
+            membership = splits[f"inner_{fold}"]
+            if not membership.eq(0).equals(splits["outer_fold"].eq(fold)) or set(membership) != set(
+                range(cfg.evaluate.oof_folds + 1)
+            ):
+                raise ValueError("内层折号与外层划分不一致")
+            table, info = read_fold_outputs(
+                source,
+                arm,
+                fold,
+                rows["label"],
+                membership,
+                rows["missing_fraction"],
+                grid,
+                opts.high_missing_fraction,
+                params,
+            )
+            folds.append(table)
+            results[arm].append(info)
+        tables[arm] = (
+            pd.concat(folds, ignore_index=True).sort_values("row_id").reset_index(drop=True)
+        )
+    computed = summarize(tables, results, opts, manifest["seed"])
+    if computed != summary:
+        raise ValueError("归档汇总、限误报阈值或指标与逐折重算不一致")
+    return manifest, tables, computed
 
 
-def compare_misses(reference_run: Path, boost_run: Path) -> dict[str, Any]:
+def _shape_profile(
+    path: Path,
+    expected_hash: str,
+    trial: pd.DataFrame,
+    shared: pd.Series,
+    limited: pd.Series,
+    joint: pd.Series,
+    cutoff: pd.Series,
+) -> dict[str, Any]:
+    # 使用调用方指定的本地训练路径，绝不按旧清单内来自其他环境的路径打开文件。
+    if digest_file(path) != expected_hash:
+        raise ValueError("诊断用训练表与归档摘要不符")
+    frame = load_aps_table(path)
+    labels = binarize_target(frame.pop("class"))
+    if digest_file(path) != expected_hash or not np.array_equal(labels, trial["label"]):
+        raise ValueError("训练文件变化或标签与归档不一致")
+    profile = shape_diagnostics(frame, labels, trial["fold"])
+    profile["observed"] = frame.count(axis=1)
+    profile["score"] = trial["probability"]
+    profile["joint_threshold"] = cutoff
+    profile["fold"] = trial["fold"]
+    profile["row_id"] = trial["row_id"]
+    profile["limited_hit"] = limited
+    profile["joint_hit"] = joint
+    stats: dict[str, Any] = {}
+    for category, mask in {
+        "limited_misses": shared & ~limited,
+        "limited_only": shared & limited & ~joint,
+        "joint_recovered": shared & joint,
+        "joint_true_positives": labels.eq(1) & joint,
+        "negatives": labels.eq(0),
+    }.items():
+        group = profile.loc[mask]
+        stats[category] = {
+            "rows": len(group),
+            "usable": int(group["valid_groups"].gt(0).sum()),
+            "nearer_positive_emd": int(group["emd_margin"].gt(0).sum()),
+            "nearer_positive_chi2": int(group["chi2_margin"].gt(0).sum()),
+            "positive_both": int((group["emd_margin"].gt(0) & group["chi2_margin"].gt(0)).sum()),
+        }
+        for column in ("emd_margin", "chi2_margin", "observed", "score"):
+            values = group[column].dropna()
+            stats[category][f"median_{column}"] = float(values.median()) if len(values) else None
+    return {
+        "groups": stats,
+        "rows": profile.loc[shared]
+        .astype(object)
+        .where(profile.loc[shared].notna(), None)
+        .to_dict("records"),
+    }
+
+
+def compare_misses(
+    reference_run: Path, boost_run: Path, *, train_path: Path | None = None
+) -> dict[str, Any]:
     old, controls, _ = _read_predictions(reference_run.resolve(), ("A0", "A1", "A2", "A3"))
     new, trials, summary = _read_predictions(boost_run.resolve(), ("A0", "A2", "B0", "B1"))
     if any(old[key] != new[key] for key in ("train_sha256", "splits_sha256")):
@@ -95,9 +197,38 @@ def compare_misses(reference_run: Path, boost_run: Path) -> dict[str, Any]:
                 "fp": int((~positive & decision).sum()),
                 "fn": int((positive & ~decision).sum()),
             }
-    return {
+    result: dict[str, Any] = {
         "reference": old["run_id"],
         "trial": new["run_id"],
         "common_ids": reference.loc[common, "row_id"].tolist(),
         "outcomes": outcomes,
     }
+    trial = trials["B1"]
+    limited = summary["groups"]["B1"]["limited"]
+    if not limited["feasible"]:
+        result["joint"] = {"feasible": False}
+        return result
+    limits = trial["fold"].map({n: item["threshold"] for n, item in enumerate(limited["folds"], 1)})
+    cutoff = pd.concat([trial["threshold"], limits], axis=1).max(axis=1)
+    joint = trial["probability"].ge(cutoff)
+    counts = error_counts(trial.assign(prediction=joint.astype(int)))
+    ref = error_counts(reference)
+    result["joint"] = {
+        "feasible": True,
+        "stage": "retrospective_oof",
+        **counts,
+        "within_limits": counts["fp"] <= ref["fp"] and counts["fn"] <= ref["fn"],
+        "recovered_ids": trial.loc[common & joint, "row_id"].tolist(),
+        "remaining_ids": trial.loc[common & ~joint, "row_id"].tolist(),
+    }
+    if train_path is not None:
+        result["shape_profile"] = _shape_profile(
+            train_path,
+            new["train_sha256"],
+            trial,
+            common,
+            trial["probability"].ge(limits),
+            joint,
+            cutoff,
+        )
+    return result

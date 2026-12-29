@@ -86,6 +86,8 @@ def build_driving_features(trips: pd.DataFrame, dt_s: float | None = None) -> pd
         车辆级特征, 索引为 VehId, 含急加速/急减速频率(每百公里)、超速比、
         低温起步比、怠速比、转速统计等。无里程或无观测时相应比率为空。
     """
+    if not trips.columns.is_unique:
+        raise ValueError("VED 行程数据包含重名列")
     missing = [c for c in REQUIRED_COLUMNS if c not in trips.columns]
     if missing:
         raise KeyError(f"trips 缺少列 {missing}")

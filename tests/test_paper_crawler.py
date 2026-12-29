@@ -138,6 +138,50 @@ def test_stable_identity_beats_earlier_title_match(crawler, identity: str) -> No
     assert matched["topics"] == {"aps": 1, "missing": 3}
 
 
+@pytest.mark.parametrize("published_first", [False, True])
+def test_dual_identifier_joins_preprint_and_publication(crawler, published_first: bool) -> None:
+    papers = []
+    preprint = _paper("Initial draft", arxiv_id="2101.00001v1")
+    publication = _paper("Published article", doi="10.1234/a")
+    publication.update(authors=["Author"], year=2022)
+    items = [(preprint, "arxiv", 7), (publication, "crossref", 3)]
+    if published_first:
+        items.reverse()
+    for item, source, score in items:
+        crawler.merge(papers, item, "aps", source, score)
+    crawler.merge(papers, preprint, "missing", "arxiv", 2)
+    crawler.merge(papers, publication, "cost", "crossref", 6)
+    assert len(papers) == 2
+    # 两篇题名不同，只有后续条目的两个稳定标识能确认同一作品。
+    link = _paper("Updated draft", doi="10.1234/a", arxiv_id="2101.00001v2")
+    crawler.merge(papers, link, "aps", "arxiv", 4)
+    crawler.merge(papers, link, "cost", "arxiv", 5)
+    (merged,) = papers
+    assert merged["doi"] == "10.1234/a" and merged["arxiv_id"] == "2101.00001v2"
+    assert merged["title"] == "Published article" and merged["venue"] == "Journal"
+    assert merged["year"] == 2022 and merged["authors"] == ["Author"]
+    assert sorted(merged["sources"]) == ["arxiv", "crossref"]
+    assert merged["topics"] == {"aps": 7, "missing": 2, "cost": 6}
+
+
+@pytest.mark.parametrize("protected", ["conflicting_doi", "exact_version"])
+def test_link_preserves_conflicting_doi_and_selected_version(crawler, protected: str) -> None:
+    papers = []
+    doi = "10.1234/b" if protected == "conflicting_doi" else ""
+    topic = "selected" if protected == "exact_version" else "aps"
+    preprint = _paper("Draft", doi=doi, arxiv_id="2101.00001v1")
+    crawler.merge(papers, preprint, topic, "arxiv", 2)
+    crawler.merge(papers, _paper("Article", doi="10.1234/a"), "aps", "crossref", 3)
+    link = _paper("Updated draft", doi="10.1234/a", arxiv_id="2101.00001v2")
+    crawler.merge(papers, link, "cost", "arxiv", 4)
+    assert {(p["doi"], p["arxiv_id"]) for p in papers} == {
+        (doi, "2101.00001v1"),
+        ("10.1234/a", ""),
+    }
+    (original,) = [p for p in papers if p["arxiv_id"] == "2101.00001v1"]
+    assert original["topics"] == {topic: 2}
+
+
 @pytest.mark.parametrize("ambiguous", [False, True])
 def test_title_fallback_requires_one_unambiguous_match(crawler, ambiguous: bool) -> None:
     papers = []

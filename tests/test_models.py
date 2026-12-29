@@ -25,6 +25,21 @@ def test_incremental_training_appends_trees(vehicle_df: pd.DataFrame) -> None:
     assert model.n_estimators_trained == 20
 
 
+def test_small_unsigned_increment_does_not_wrap_forest_size() -> None:
+    labels = pd.Series([0, 1] * 16)
+    data = pd.DataFrame({"signal": labels})
+    model = ModuleWeightModel(n_estimators=250, max_depth=1, class_weight=None).fit(data, labels)
+    # 250 + 10 跨过 uint8 上限，下一次从已超过 255 的树数继续追加。
+    assert model.n_estimators_trained == 250
+    model.incremental_fit(data, labels, np.uint8(10))
+    assert model.n_estimators_trained == 260
+    with pytest.raises(ValueError, match="正增量"):
+        model.incremental_fit(data, labels, np.uint8(0))
+    model.incremental_fit(data, labels, np.uint8(1))
+    assert model.n_estimators_trained == 261
+    assert model.predict(data).tolist() == labels.tolist()
+
+
 def test_incremental_fit_requires_trained_model(vehicle_df: pd.DataFrame) -> None:
     X, y = prepare_binary_dataset(vehicle_df, target="Need_Maintenance")
     model = ModuleWeightModel(n_estimators=10)

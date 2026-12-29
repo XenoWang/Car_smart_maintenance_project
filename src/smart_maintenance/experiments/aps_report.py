@@ -152,12 +152,15 @@ def _limited_comparison(
         raise ValueError("限误报阈值缺少对应的外层折")
     limited["prediction"] = (limited["probability"] >= limited["threshold"]).astype(int)
     paired = paired_comparison(baseline, limited, options, seed)
+    within_limits = paired["fp_delta"] <= 0 and paired["fn_delta"] <= 0
+    if not within_limits and paired["status"] == "eligible":
+        paired["status"] = "over_budget"
     for fold, choice in enumerate(choices, 1):
         choice["outer"] = error_counts(limited[limited["fold"] == fold])
     return {
         "folds": choices,
         "feasible": True,
-        "within_limits": paired["fp_delta"] <= 0 and paired["fn_delta"] <= 0,
+        "within_limits": within_limits,
         "against_a2": paired,
         **scores(limited, options.high_missing_fraction),
     }

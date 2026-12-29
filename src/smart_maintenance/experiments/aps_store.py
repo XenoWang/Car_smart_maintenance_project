@@ -197,6 +197,22 @@ def _check_features(
         raise ValueError("入选特征与生成记录不一致")
 
 
+def boost_parameters(cfg: DictConfig) -> dict[str, Any]:
+    """训练与归档核验共用实际的提升树构造参数。"""
+    return {
+        "objective": "binary:logistic",
+        "tree_method": "hist",
+        "device": cfg.ablation.boost_device,
+        "n_estimators": cfg.model.n_estimators,
+        "max_depth": cfg.ablation.boost_depth,
+        "learning_rate": cfg.ablation.boost_learning_rate,
+        "random_state": cfg.model.random_state,
+        "n_jobs": cfg.model.n_jobs,
+        "subsample": 1.0,
+        "colsample_bytree": 1.0,
+    }
+
+
 def read_fold(
     directory: Path,
     key: str,
@@ -211,12 +227,53 @@ def read_fold(
     raw_missing: pd.DataFrame,
     missing_threshold: float,
     derived_missing: pd.DataFrame | None,
-    boost_device: str | None,
+    boost_params: dict[str, Any] | None,
     fresh: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """对照原始行号和内层折外概率核验记录，不反序列化历史森林。"""
     if not fresh:
         verify(directory, key, FOLD_FILES)
+    table, info = read_fold_outputs(
+        directory,
+        variant,
+        fold,
+        labels,
+        membership,
+        missing_fraction,
+        grid,
+        high_missing,
+        boost_params,
+    )
+    train = membership > 0
+    _check_features(
+        info["features"], variant, raw_missing, train, missing_threshold, derived_missing
+    )
+    for index, record in enumerate(info["inner_features"], 1):
+        _check_features(
+            record,
+            variant,
+            raw_missing,
+            train & (membership != index),
+            missing_threshold,
+            derived_missing,
+        )
+    if fresh:
+        seal(directory, key, FOLD_FILES)
+    return table, info
+
+
+def read_fold_outputs(
+    directory: Path,
+    variant: str,
+    fold: int,
+    labels: pd.Series,
+    membership: pd.Series,
+    missing_fraction: pd.Series,
+    grid: np.ndarray,
+    high_missing: float,
+    boost_params: dict[str, Any] | None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """从已核验摘要的折记录重算决策和指标，供恢复与跨版本归档分析共用。"""
     info = load_json(directory / "fold.json")
     table = pd.read_csv(directory / "predictions.csv", float_precision="round_trip")
     inner = pd.read_csv(directory / "inner_oof.csv", float_precision="round_trip")
@@ -230,23 +287,12 @@ def read_fold(
         devices = [info["fit_device"], *info["inner_fit_devices"]]
         if (
             info["native_missing"] is not (variant == "B1")
-            or "boost_fit_params" not in info
+            or boost_params is None
+            or digest_object(info.get("boost_fit_params")) != digest_object(boost_params)
             or len(devices) != len(info["inner_features"]) + 1
-            or any(device.split(":")[0] != boost_device for device in devices)
+            or any(device.split(":")[0] != boost_params["device"] for device in devices)
         ):
-            raise ValueError("提升树训练设备或缺失处理方式不符")
-    _check_features(
-        info["features"], variant, raw_missing, train, missing_threshold, derived_missing
-    )
-    for index, record in enumerate(info["inner_features"], 1):
-        _check_features(
-            record,
-            variant,
-            raw_missing,
-            train & (membership != index),
-            missing_threshold,
-            derived_missing,
-        )
+            raise ValueError("提升树训练设备、参数或缺失处理方式不符")
     if not (
         info["train_rows"] == int(train.sum())
         and info["roundtrip"] is True
@@ -274,9 +320,7 @@ def read_fold(
         raise ValueError("折预测与已冻结划分、标签或阈值不一致")
     if scores(table, high_missing) != info["metrics"]:
         raise ValueError("外层折指标与逐行预测不一致")
-    if fresh:
-        seal(directory, key, FOLD_FILES)
-    if boost_device is not None and variant in ("A2", "B0", "B1"):
+    if boost_params is not None and variant in ("A2", "B0", "B1"):
         # 仅在内存保留已验真的内层记录。限误报阈值不接触外层标签。
         info["_inner_oof"] = inner
     return table, info

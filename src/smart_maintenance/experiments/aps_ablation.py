@@ -30,6 +30,7 @@ from smart_maintenance.experiments.aps_report import (
 )
 from smart_maintenance.experiments.aps_store import (
     REPORT_FILES,
+    boost_parameters,
     digest_file,
     exclusive_run,
     identity,
@@ -240,18 +241,7 @@ def _train_estimator(
 
     from xgboost import XGBClassifier
 
-    params: dict[str, Any] = {
-        "objective": "binary:logistic",
-        "tree_method": "hist",
-        "device": cfg.ablation.boost_device,
-        "n_estimators": cfg.model.n_estimators,
-        "max_depth": cfg.ablation.boost_depth,
-        "learning_rate": cfg.ablation.boost_learning_rate,
-        "random_state": cfg.model.random_state,
-        "n_jobs": cfg.model.n_jobs,
-        "subsample": 1.0,
-        "colsample_bytree": 1.0,
-    }
+    params = boost_parameters(cfg)
     classifier = XGBClassifier(**params)
     features = BaselineFeatures(
         cfg.data.missing_threshold,
@@ -431,6 +421,7 @@ def _fold_records(
         histogram_features(frame).isna() if "A2" in variants_for(cfg.ablation) else None
     )
     loaded: FoldRecords = {}
+    boost_params = boost_parameters(cfg) if cfg.ablation.boost else None
     pending = []
     for name in variants_for(cfg.ablation):
         for fold in range(1, cfg.ablation.outer_folds + 1):
@@ -450,10 +441,21 @@ def _fold_records(
                     raw_missing=raw_missing,
                     missing_threshold=cfg.data.missing_threshold,
                     derived_missing=derived_missing,
-                    boost_device=cfg.ablation.boost_device if cfg.ablation.boost else None,
+                    boost_params=boost_params,
                 )
             else:
                 pending.append((name, fold, directory))
+    # 先核对所有已完成的可比模型，即便同折 A0 尚未完成，也核对 B0 和 B1。
+    if boost_params is not None:
+        for fold in range(1, cfg.ablation.outer_folds + 1):
+            completed = [
+                loaded[name, fold][1] for name in ("A0", "B0", "B1") if (name, fold) in loaded
+            ]
+            for info in completed[1:]:
+                if any(
+                    info[field] != completed[0][field] for field in ("features", "inner_features")
+                ):
+                    raise ValueError("已完成折的提升树与基线特征选择不一致")
     if fit_missing:
         for name, fold, directory in pending:
             print(f"{name} fold {fold}/{cfg.ablation.outer_folds}", flush=True)
@@ -472,7 +474,7 @@ def _fold_records(
                 raw_missing=raw_missing,
                 missing_threshold=cfg.data.missing_threshold,
                 derived_missing=derived_missing,
-                boost_device=cfg.ablation.boost_device if cfg.ablation.boost else None,
+                boost_params=boost_params,
                 fresh=True,
             )
     return loaded

@@ -92,6 +92,49 @@ def test_a1_indicator_is_fitted_only_on_retained_training_columns() -> None:
     assert observed.to_numpy().tolist() == [[3, 3.5, 0], [3, 3.5, 1]]
 
 
+def test_native_missing_restores_integer_feature_order_after_selection(tmp_path: Path) -> None:
+    # 列名与位置无关，居中的常量列会被筛除。预测时保留训练顺序和真实缺失。
+    train = pd.DataFrame(
+        {40: [1, 3, np.nan, 5], 10: 0, 20: [4, 2, 7, 1]}, index=[7, 5, 12, 8]
+    )
+    model = BaselineFeatures(0.5, 0, 1, native_missing=True).fit(train, np.array([0, 0, 1, 1]))
+    path = tmp_path / "native.joblib"
+    joblib.dump(model, path)
+    restored = joblib.load(path)
+    assert restored.get_params()["native_missing"] is True
+    probe = pd.DataFrame({99: 9, 20: [6, np.nan], 10: 0, 40: [np.nan, 8]}, index=[44, 13])
+    actual = restored.transform(probe)
+    assert actual.index.tolist() == [44, 13]
+    np.testing.assert_array_equal(actual.to_numpy(), [[np.nan, 6], [8, np.nan]])
+    with pytest.raises(ValueError, match="40"):
+        restored.transform(probe.drop(columns=40))
+
+
+@pytest.mark.parametrize("indicator", [False, True])
+def test_legacy_feature_parameters_survive_clone_and_refit(tmp_path: Path, indicator: bool) -> None:
+    train = pd.DataFrame({"sensor": [1.0, np.nan, 3.0, 5.0]})
+    labels = np.array([0, 1, 0, 1])
+    model = BaselineFeatures(0.5, 0, 1, add_indicator=indicator).fit(train, labels)
+    # 仅在临时合成产物中模拟两代旧状态，早期版本还没有标记或分箱参数。
+    del model.native_missing, model.native_missing_
+    if not indicator:
+        del model.add_indicator, model.histogram_groups, model.histogram_groups_
+    path = tmp_path / "legacy.joblib"
+    joblib.dump(model, path)
+    restored = joblib.load(path)
+    params = restored.get_params()
+    assert params["native_missing"] is False and params["add_indicator"] is indicator
+    assert params["histogram_groups"] == ()
+    probe = pd.DataFrame({"sensor": [np.nan]})
+    # 手算原始中位数为 3，重拟合后为 13，标记参数为真时缺失位始终为 1。
+    assert restored.transform(probe).to_numpy().tolist() == ([[3, 1]] if indicator else [[3]])
+    for transformer in (clone(restored), restored):
+        transformer.fit(train + 10, labels)
+        assert transformer.transform(probe).to_numpy().tolist() == (
+            [[13, 1]] if indicator else [[13]]
+        )
+
+
 def test_a2_derives_before_imputation_and_preserves_raw_contract(tmp_path: Path) -> None:
     data = histograms()
     transformer = clone(BaselineFeatures(0.5, 0, 1, histogram_groups=GROUPS))

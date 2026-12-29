@@ -1,8 +1,10 @@
 """提升树对照的内层预算、外层验收、训练折隔离和跨运行诊断。"""
 
+import hashlib
 import json
 import runpy
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 import joblib
@@ -13,6 +15,7 @@ from omegaconf import OmegaConf
 from xgboost import XGBClassifier
 
 from smart_maintenance.experiments import aps_ablation as experiment
+from smart_maintenance.experiments import aps_joint
 from smart_maintenance.experiments.aps_budget import choose_budget_threshold
 from smart_maintenance.experiments.aps_diagnostics import compare_misses
 from smart_maintenance.experiments.aps_report import _limited_comparison
@@ -104,6 +107,34 @@ def test_held_out_errors_cannot_reselect_inner_threshold():
         assert result["within_limits"] is accepted
 
 
+def test_cost_saving_does_not_override_the_a2_false_positive_limit():
+    # 参照全判负，候选全判正。分层抽样每次净减少 490 分，误报仍超过上限。
+    outer = pd.DataFrame(
+        {
+            "row_id": [0, 1],
+            "label": [0, 1],
+            "fold": 1,
+            "prediction": [0, 0],
+            "missing_fraction": 0.0,
+            "probability": [0.9, 0.9],
+        }
+    )
+    opt = OmegaConf.create(
+        {
+            "min_winning_folds": 1,
+            "bootstrap_samples": 100,
+            "confidence": 0.95,
+            "high_missing_fraction": 0.1,
+        }
+    )
+    ref = [{"_inner_oof": _inner(), "threshold": 0.5}]
+    trial = [{"_inner_oof": _inner().assign(probability=[0.6, 0.6, 0.2, 0.8, 0.6])}]
+    result = _limited_comparison(outer, outer, ref, trial, opt, 42)
+    assert result["against_a2"]["paired_cost_interval"] == [-490, -490]
+    assert not result["within_limits"]
+    assert result["against_a2"]["status"] == "over_budget"
+
+
 def test_native_missing_preserves_selected_columns_and_validation_nan():
     data = pd.DataFrame({"x": [1.0, 3.0, np.nan, 5.0], "sparse": [1.0, np.nan, np.nan, np.nan]})
     y = pd.Series([0, 1, 0, 1])
@@ -118,6 +149,116 @@ def test_native_missing_preserves_selected_columns_and_validation_nan():
         native.fit(data.assign(category="text"), y)
 
 
+def _reject_inconsistent_archives(cfg, reference, run):
+    folder = run / "B1/fold-02"
+    for field, reason in (
+        ("prediction", "折预测"),
+        ("boost_fit_params", "参数"),
+        ("threshold", "重算"),
+        ("inner_fold", "内层折外"),
+        ("selected", "特征选择"),
+    ):
+        file = {
+            "prediction": folder / "predictions.csv",
+            "threshold": run / "summary.json",
+            "boost_fit_params": folder / "fold.json",
+            "inner_fold": folder / "inner_oof.csv",
+            "selected": folder / "fold.json",
+        }[field]
+        marker = file.parent / "complete.json"
+        saved, seal = file.read_bytes(), marker.read_bytes()
+        try:
+            if field in {"prediction", "inner_fold"}:
+                frame = pd.read_csv(file, float_precision="round_trip")
+                frame.loc[0, field] = 1 - frame.loc[0, field] if field == "prediction" else 0
+                frame.to_csv(file, index=False)
+            else:
+                data = json.loads(saved)
+                if field == "threshold":
+                    data["groups"]["B1"]["limited"]["folds"][0]["threshold"] = 0.0
+                elif field == "selected":
+                    data["features"]["selected"] = ["numeric__ag_000"]
+                else:
+                    data["boost_fit_params"]["n_estimators"] += 1
+                file.write_text(json.dumps(data), encoding="utf-8")
+            digest = json.loads(seal)
+            digest["files"][file.name] = hashlib.sha256(file.read_bytes()).hexdigest()
+            marker.write_text(json.dumps(digest), encoding="utf-8")
+            with pytest.raises(ValueError, match=reason):
+                compare_misses(reference, run)
+            if field == "boost_fit_params":
+                with pytest.raises(ValueError, match="参数"):
+                    experiment.preflight(cfg, run)
+            if field == "selected":
+                # 删除完成状态的效果限于临时夹具。已有折相互矛盾时，不允许补训较早的折。
+                with ExitStack() as restore:
+                    for path in (run / "complete.json", run / "A0/fold-01/complete.json"):
+                        moved = path.rename(path.with_suffix(".pending"))
+                        restore.callback(moved.rename, path)
+                    with pytest.raises(ValueError, match="特征选择"):
+                        experiment.preflight(cfg, run)
+                    with pytest.raises(ValueError, match="特征选择"):
+                        experiment.compare(cfg, run)
+                    assert not (run / "A0/fold-01/complete.json").exists()
+        finally:
+            file.write_bytes(saved)
+            marker.write_bytes(seal)
+
+
+def _check_joint_review(cfg, run, data, monkeypatch):
+    # 先准备隔离的四条记录，未见分箱值令该表无法被训练表覆盖。
+    holdout = data.iloc[:4].copy()
+    holdout["ag_009"] = 11
+    holdout["signal"] = [1, 1, 0, 0]
+    holdout["class"] = ["pos", "neg", "pos", "neg"]
+    path = Path(cfg.data.test_path)
+    assert path.parent == Path(cfg.data.train_path).parent
+    holdout.to_csv(path, index=False)
+    read_samples = aps_joint._read_samples
+    opened = []
+
+    def read_frozen(source, rows, width):
+        (frozen_file,) = (run.parent / "joint_review").glob("*/frozen.json")
+        frozen = json.loads(frozen_file.read_bytes())
+        rule = frozen["rule"]
+        assert frozen["thresholds"]["B1"] == max(rule["grid"], rule["budget"]["threshold"])
+        assert set(frozen["thresholds"]) == {"A2", "B1"}
+        assert not (frozen_file.parent / "complete.json").exists()
+        for name, fingerprint in frozen["files"].items():
+            assert (
+                hashlib.sha256((frozen_file.parent / name).read_bytes()).hexdigest() == fingerprint
+            )
+        opened.append(source)
+        return read_samples(source, rows, width)
+
+    monkeypatch.setattr(aps_joint, "_read_samples", read_frozen)
+    output = aps_joint.joint_review(cfg, run)
+    assert opened == [path]
+    assert (output / "complete.json").is_file()
+    result = json.loads((output / "official.json").read_bytes())
+    assert result["public_test_previously_explored"] and result["aps_shared_records"] == 0
+    assert result["within_limits"] == (result["delta"]["fp"] <= 0 and result["delta"]["fn"] <= 0)
+    for name in ("A2", "B1"):
+        book = json.loads((output / name / "fit.json").read_bytes())
+        model = joblib.load(output / name / "model.joblib")
+        assert model.threshold == book["threshold"]
+        prediction = model.predict(holdout.drop(columns="class")).tolist()
+        if name == "B1":
+            prob = model.predict_proba(holdout.drop(columns="class"))["pos"]
+            assert (
+                prediction
+                == ((prob >= book["grid_threshold"]) & (prob >= book["budget"]["threshold"]))
+                .astype(int)
+                .tolist()
+            )
+        # 每对相同特征而标签相反，必有一个错误。
+        metrics = result["results"][name]
+        assert metrics["fp"] + metrics["fn"] == 2
+        assert metrics["cost"] == 10 * (prediction[1] + prediction[3]) + 500 * (
+            2 - prediction[0] - prediction[2]
+        )
+
+
 def test_boost_fold_weights_and_reproducible_miss_report(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("SM_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("MPLCONFIGDIR", str(tmp_path / "mpl"))
@@ -129,6 +270,7 @@ def test_boost_fold_weights_and_reproducible_miss_report(tmp_path, monkeypatch, 
     cfg.ablation.expected_train_rows = 100
     cfg.ablation.expected_train_positives = 20
     cfg.ablation.expected_features = 71
+    cfg.ablation.expected_test_rows = 4
     cfg.ablation.outer_folds = cfg.ablation.min_winning_folds = 2
     cfg.evaluate.oof_folds = 2
     path = Path(cfg.data.train_path)
@@ -180,11 +322,26 @@ def test_boost_fold_weights_and_reproducible_miss_report(tmp_path, monkeypatch, 
     entry(["misses", "--reference-run", str(reference), "--boost-run", str(run)])
     report = json.loads(capsys.readouterr().out)
     assert report["common_ids"] == [0]
+    profile = compare_misses(reference, run, train_path=path)
+    assert profile["shape_profile"]["rows"][0]["row_id"] == 0
+    assert profile["shape_profile"]["rows"][0]["valid_groups"] == 7
+    assert profile["shape_profile"]["rows"][0]["emd_margin"] == 0
+    assert profile["shape_profile"]["rows"][0]["chi2_margin"] == 0
+    assert profile["shape_profile"]["groups"]["negatives"]["positive_both"] == 0
+    assert profile["joint"]["stage"] == "retrospective_oof"
+    assert profile["joint"]["recovered_ids"] == sorted(
+        set(report["outcomes"]["B1_grid"]["recovered_ids"])
+        & set(report["outcomes"]["B1_limited"]["recovered_ids"])
+    )
+    _reject_inconsistent_archives(cfg, reference, run)
+    with pytest.raises(ValueError, match="训练表"):
+        compare_misses(reference, run, train_path=run / "splits.csv")
     assert set(report["outcomes"]) == {"B0_grid", "B1_grid", "B0_limited", "B1_limited"}
     for row in report["outcomes"].values():
         assert len(row["recovered_ids"]) + row["remaining"] == 1
     with pytest.raises(ValueError, match="复评"):
         experiment.reevaluate(cfg, run, "B1")
+    _check_joint_review(cfg, run, data, monkeypatch)
     cfg.ablation.include_a3 = True
     with pytest.raises(ValueError, match="同时"):
         experiment.preflight(cfg)

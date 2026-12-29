@@ -93,7 +93,8 @@ class ModuleWeightModel(BaseModel):
             # 显式传入与类别分布一致的权重字典
             weights = compute_class_weight("balanced", classes=forest.classes_, y=y)
             forest.class_weight = dict(zip(forest.classes_, weights, strict=True))
-        forest.n_estimators += n_estimators_add
+        # 两端都可能是固定宽度的 NumPy 整数，在 Python 整数域中累加。
+        forest.n_estimators = int(forest.n_estimators) + int(n_estimators_add)
         self.model = forest.fit(X, y)
         self._importance = {}
         return self

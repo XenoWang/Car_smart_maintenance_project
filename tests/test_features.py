@@ -30,6 +30,13 @@ def test_cold_start_detected(trip_signals: pd.DataFrame) -> None:
     assert (feats["cold_start_ratio"] == 0.5).all()
 
 
+def test_duplicate_rpm_cannot_shift_load_into_temperature(trip_signals: pd.DataFrame) -> None:
+    # 第二列转速即使和第一列相同，也会让按位置取值的负荷、环境温度发生错位。
+    duplicate = pd.concat([trip_signals, trip_signals[["rpm"]]], axis=1)
+    with pytest.raises(ValueError, match="重名"):
+        build_driving_features(duplicate)
+
+
 def test_missing_columns_raises() -> None:
     with pytest.raises(KeyError):
         build_driving_features(pd.DataFrame({"VehId": [1]}))

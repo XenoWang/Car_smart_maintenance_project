@@ -272,6 +272,24 @@ def _find_match(records: list[Record], item: Record, *, exact_version: bool) -> 
     return None
 
 
+def _link_preprint(records: list[Record], published: Record, identifier: str) -> None:
+    """同一条新元数据同时给出 DOI 和预印本编号时，合并先前分开收录的作品。"""
+    base = arxiv_base(identifier)
+    matches = [record for record in records if arxiv_base(record["arxiv_id"]) == base]
+    if matches:
+        # 不覆盖已有的 DOI 归属，不吞并定向收集的版本或有歧义的记录。
+        if len(matches) != 1 or matches[0]["doi"] or "selected" in matches[0]["topics"]:
+            return
+        preprint = matches[0]
+        for source in preprint["sources"]:
+            if source not in published["sources"]:
+                published["sources"].append(source)
+        for topic, score in preprint["topics"].items():
+            published["topics"][topic] = max(score, published["topics"].get(topic, 0))
+        records.remove(preprint)
+    published["arxiv_id"] = identifier
+
+
 def merge(records: list[Record], item: Record, topic: str, source: str, score: int) -> None:
     """Prefer published metadata and preserve the preprint link when a work overlaps."""
     record = _find_match(records, item, exact_version=topic == "selected")
@@ -279,7 +297,11 @@ def merge(records: list[Record], item: Record, topic: str, source: str, score: i
         if source == "crossref" and "crossref" not in record["sources"]:
             for field in ("title", "year", "venue", "authors", "doi"):
                 record[field] = item[field]
-        record["arxiv_id"] = record["arxiv_id"] or item["arxiv_id"]
+        if not record["arxiv_id"] and item["arxiv_id"]:
+            if topic != "selected" and item["doi"] and item["doi"] == record["doi"]:
+                _link_preprint(records, record, item["arxiv_id"])
+            else:
+                record["arxiv_id"] = item["arxiv_id"]
         record["doi"] = record["doi"] or item["doi"]
     else:
         record = {k: v for k, v in item.items() if k != "abstract"}
