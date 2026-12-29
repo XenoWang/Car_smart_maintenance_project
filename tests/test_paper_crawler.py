@@ -2,6 +2,7 @@
 
 import importlib
 import json
+from itertools import permutations
 from pathlib import Path
 from unittest.mock import Mock
 from urllib.parse import urlsplit
@@ -136,6 +137,90 @@ def test_stable_identity_beats_earlier_title_match(crawler, identity: str) -> No
     else:
         assert matched["arxiv_id"].startswith("2101.00002v")
     assert matched["topics"] == {"aps": 1, "missing": 3}
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_later_identifier_undoes_tentative_title_match(crawler, order) -> None:
+    # DOI a 只属于第二条预印本。同名的第一条预印本不能继承出版方信息或主题分。
+    records = [
+        (_paper("Same title", doi="10.1234/a"), "aps", "crossref", 3),
+        (_paper("Same title", arxiv_id="2101.00001v1"), "missing", "arxiv", 5),
+        (_paper("Same title", doi="10.1234/a", arxiv_id="2101.00002v1"), "cost", "arxiv", 7),
+    ]
+    papers = []
+    for index in order:
+        crawler.merge(papers, *records[index])
+    assert len(papers) == 2
+    by_id = {p["arxiv_id"]: p for p in papers}
+    unrelated = by_id["2101.00001v1"]
+    assert unrelated["doi"] == "" and unrelated["sources"] == ["arxiv"]
+    assert unrelated["topics"] == {"missing": 5}
+    published = by_id["2101.00002v1"]
+    assert published["doi"] == "10.1234/a" and published["venue"] == "Journal"
+    assert sorted(published["sources"]) == ["arxiv", "crossref"]
+    assert published["topics"] == {"aps": 3, "cost": 7}
+
+
+def test_second_publication_invalidates_previously_unique_title(crawler) -> None:
+    papers = []
+    crawler.merge(papers, _paper("Same title", doi="10.1234/a"), "aps", "crossref", 3)
+    crawler.merge(papers, _paper("Same title", arxiv_id="2101.00001v1"), "cost", "arxiv", 5)
+    (pair,) = papers
+    assert pair["doi"] == "10.1234/a" and pair["arxiv_id"] == "2101.00001v1"
+    # 新增同题名的第二个 DOI 后，原先唯一的题名配对应解除且各自主题应恢复。
+    crawler.merge(papers, _paper("Same title", doi="10.1234/b"), "missing", "crossref", 7)
+    assert {(p["doi"], p["arxiv_id"]): p["topics"] for p in papers} == {
+        ("10.1234/a", ""): {"aps": 3},
+        ("10.1234/b", ""): {"missing": 7},
+        ("", "2101.00001v1"): {"cost": 5},
+    }
+
+
+def test_selected_version_is_never_paired_by_title(crawler) -> None:
+    papers = []
+    crawler.merge(papers, _paper("Same title", doi="10.1234/a"), "aps", "crossref", 3)
+    crawler.merge(papers, _paper("Same title", arxiv_id="2101.00001v1"), "selected", "arxiv", 1)
+    assert {(p["doi"], p["arxiv_id"]) for p in papers} == {
+        ("10.1234/a", ""),
+        ("", "2101.00001v1"),
+    }
+
+
+@pytest.mark.parametrize("sources", [("crossref", "arxiv"), ("arxiv", "crossref")])
+def test_cli_resolves_ids_before_titles_without_exporting_internal_fields(
+    crawler, monkeypatch, sources
+) -> None:
+    shared, unique = "Scania APS failure comparison", "Scania APS failure estimation"
+    # 先到的同名预印本没有 DOI，后一条有确切 DOI。另一篇仍应按唯一标题合并。
+    items = [
+        ("2101.00001v1", shared, ""),
+        ("2101.00002v1", shared, "<ax:doi>10.1234/example0</ax:doi>"),
+        ("2101.00003v1", unique, ""),
+    ]
+    entries = "".join(
+        f"<entry><id>https://arxiv.org/abs/{identifier}</id><title>{title}</title>"
+        f"<published>2020-01-01T00:00:00Z</published>{doi}</entry>"
+        for identifier, title, doi in items
+    )
+    feed = (
+        '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:ax="http://arxiv.org/schemas/atom">'
+        f"{entries}</feed>"
+    ).encode()
+    responses = {"api.crossref.org": metadata(shared, unique), "export.arxiv.org": feed}
+    monkeypatch.setattr(crawler.Client, "get", lambda self, url: responses[urlsplit(url).hostname])
+    assert crawler.main(["--topics", "aps", "--sources", *sources]) == 0
+    (run,) = crawler.OUTPUT.iterdir()
+    report = json.loads((run / "papers.json").read_bytes())
+    assert report["unique_matches"] == len(report["papers"]) == 3
+    assert {(p["arxiv_id"], p["doi"], p["year"]) for p in report["papers"]} == {
+        ("2101.00001v1", "", 2020),
+        ("2101.00002v1", "10.1234/example0", 2021),
+        ("2101.00003v1", "10.1234/example1", 2021),
+    }
+    public_fields = {"title", "year", "authors", "venue", "doi", "arxiv_id", "topics", "sources"}
+    for paper in report["papers"]:
+        assert set(paper) == public_fields
+        assert set(paper["sources"]) == ({"arxiv", "crossref"} if paper["doi"] else {"arxiv"})
 
 
 @pytest.mark.parametrize("published_first", [False, True])

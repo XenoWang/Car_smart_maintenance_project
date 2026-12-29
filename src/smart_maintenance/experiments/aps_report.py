@@ -25,6 +25,11 @@ def variants_for(options: DictConfig) -> tuple[str, ...]:
     boost = options.get("boost", False)
     if not isinstance(boost, bool) or (enabled and boost):
         raise ValueError("boost 必须为布尔值且不能与 include_a3 同时启用")
+    b2 = options.get("b2", False)
+    if not isinstance(b2, bool) or (b2 and not boost):
+        raise ValueError("b2 只能在提升树协议中启用，须使用布尔值")
+    if b2:
+        return ("A0", "A2", "B1", "B2")
     if boost:
         return ("A0", "A2", "B0", "B1")
     return (*VARIANTS, "A3") if enabled else VARIANTS
@@ -166,6 +171,52 @@ def _limited_comparison(
     }
 
 
+def joint_predictions(table: pd.DataFrame, limited: dict[str, Any]) -> pd.DataFrame:
+    """固定一份分数，只有两条规则均报正才判正。无解时不回退为单阈值。"""
+    if not limited["feasible"]:
+        raise ValueError("无可行的限误报阈值，不能给出共同报警结果")
+    per_fold = {k: row["threshold"] for k, row in enumerate(limited["folds"], 1)}
+    limits = table["fold"].map(per_fold)
+    if not limits.between(0, 1).all():
+        raise ValueError("共同报警缺少有效的限误报阈值")
+    threshold = np.maximum(table["threshold"], limits)
+    return table.assign(
+        threshold=threshold, prediction=table["probability"].ge(threshold).astype(int)
+    )
+
+
+def _distance_summary(
+    tables: dict[str, pd.DataFrame], groups: dict[str, Any], options: DictConfig, seed: int
+) -> None:
+    joint = {}
+    for arm in ("B1", "B2"):
+        group = groups[arm]
+        decisions = joint_predictions(tables[arm], group["limited"])
+        joint[arm] = decisions
+        folds = [
+            scores(part, options.high_missing_fraction)
+            for _, part in decisions.groupby("fold", sort=True)
+        ]
+        thresholds = decisions.groupby("fold", sort=True)["threshold"].first().tolist()
+        pair = paired_comparison(tables["A2"], decisions, options, seed)
+        ok = pair["fp_delta"] <= 0 and pair["fn_delta"] <= 0
+        if not ok and pair["status"] == "eligible":
+            pair["status"] = "over_budget"
+        group["joint"] = {
+            **scores(decisions, options.high_missing_fraction),
+            "thresholds": thresholds,
+            "threshold_std": float(np.std(thresholds)),
+            "fold_costs": [item["cost"] for item in folds],
+            "fold_metrics": folds,
+            "against_a2": pair,
+            "within_limits": ok,
+        }
+    change = paired_comparison(joint["B1"], joint["B2"], options, seed)
+    if not groups["B2"]["joint"]["within_limits"] and change["status"] == "eligible":
+        change["status"] = "over_budget"
+    groups["B2"]["joint"]["against_b1"] = change
+
+
 def summarize(
     tables: dict[str, pd.DataFrame],
     results: dict[str, list[dict[str, Any]]],
@@ -219,7 +270,7 @@ def summarize(
                     sorted(set(base["features"]["selected"]) - set(trial["features"]["selected"]))
                 )
             paired["baseline_features_removed_by_fold"] = lost_columns
-            if name in ("B0", "B1"):
+            if name in ("B0", "B1", "B2"):
                 for base_fold, trial_fold in zip(results["A0"], folds, strict=True):
                     if (
                         base_fold["features"] != trial_fold["features"]
@@ -236,11 +287,26 @@ def summarize(
                 groups[name]["limited"] = _limited_comparison(
                     tables["A2"], table, results["A2"], folds, options, seed
                 )
+                if name == "B2":
+                    counts = [len(row["distance_features"]["columns"]) for row in folds]
+                    groups[name]["added_generated"] = counts
+                    groups[name]["added_selected"] = counts
+                    groups[name]["mean_selected"] += float(np.mean(counts))
             elif not any(groups[name]["added_selected"]) and paired["status"] != "manual_review":
                 paired["status"] = "no_added_features"
             groups[name]["comparison"] = paired
     eligible = [name for name in variants[1:] if groups[name]["comparison"]["status"] == "eligible"]
     eligible.sort(key=lambda name: (groups[name]["cost"], groups[name]["fn"], name))
+    if "B2" in groups:
+        _distance_summary(tables, groups, options, seed)
+        eligible = [
+            name
+            for name in ("B1", "B2")
+            if groups[name]["joint"]["against_a2"]["status"] == "eligible"
+        ]
+        eligible.sort(
+            key=lambda name: (groups[name]["joint"]["cost"], groups[name]["joint"]["fn"], name)
+        )
     if "A3" in groups:
         # 只在所有折外预测完成后按同一行号回看，子集不参与拟合或选阈值。
         positives = tables["A0"]["label"].eq(1)
@@ -257,7 +323,7 @@ def summarize(
         "stage": "nested_training_only",
         "groups": groups,
         "eligible": eligible,
-        "recommended": eligible[0] if eligible else "A0",
+        "recommended": eligible[0] if eligible else ("A2" if "B2" in groups else "A0"),
         "outer_folds": options.outer_folds,
         "min_winning_folds": options.min_winning_folds,
         "confidence": options.confidence,
@@ -267,7 +333,11 @@ def summarize(
 
 
 def _precision_recall_plot(
-    directory: Path, records: FoldRecords, outer_folds: int, variants: tuple[str, ...]
+    directory: Path,
+    records: FoldRecords,
+    outer_folds: int,
+    variants: tuple[str, ...],
+    groups: dict[str, Any],
 ) -> None:
     """各折单独画曲线，只标出内层已确定的决策点，绝不据外层曲线重新选阈值。"""
     from matplotlib.figure import Figure
@@ -278,6 +348,8 @@ def _precision_recall_plot(
         for fold in range(1, outer_folds + 1):
             table, info = records[name, fold]
             metrics = info["metrics"]
+            if "joint" in groups[name]:
+                metrics = groups[name]["joint"]["fold_metrics"][fold - 1]
             precision, recall, _ = precision_recall_curve(table["label"], table["probability"])
             color = f"C{(fold - 1) % 10}"
             axis.step(
@@ -289,7 +361,7 @@ def _precision_recall_plot(
                 alpha=0.85,
                 label=f"Fold {fold}   AP {metrics['average_precision']:.3f}",
             )
-            if table["prediction"].any():
+            if metrics["recall"] or metrics["fp"]:
                 axis.scatter(
                     metrics["recall"],
                     metrics["precision"],
@@ -317,11 +389,15 @@ def _percent(rate: float | None) -> str:
 def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords) -> None:
     from matplotlib.figure import Figure
 
-    groups = summary["groups"]
+    original = summary["groups"]
+    distance = "B2" in original
+    groups = {name: {**data, **data.get("joint", {})} for name, data in original.items()}
     variants = tuple(groups)
-    boost = "B0" in groups
+    boost = "B1" in groups
+    candidates = ("B1", "B2") if distance else ("B0", "B1")
+    baseline = "A2" if distance else "A0"
     lines = [
-        "# APS 训练集嵌套交叉验证",
+        "# APS 分布距离对照 · B1 与 B2 采用共同报警" if distance else "# APS 训练集嵌套交叉验证",
         "",
         f"主比较建议保留或进一步验证 **{summary['recommended']}**。未读取官方测试集，未切换默认模型。",
         f"{len(variants)} 组均完成 {summary['outer_folds']} 折，每组覆盖 {groups['A0']['rows']} 条训练样本。"
@@ -355,13 +431,14 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
         "",
         "## 逐折成本",
         "",
-        "每折成本按 10 × FP + 500 × FN 计算。差值为候选减 A0，负数表示改善，零分差不计胜。",
+        "每折成本按 10 × FP + 500 × FN 计算。负差值表示改善，零分差不计胜。",
         "",
-        "| 外层折 | A0 |" + "".join(f" {name} | {name} − A0 |" for name in variants[1:]),
+        f"| 外层折 | {baseline} |"
+        + "".join(f" {name} | {name} − {baseline} |" for name in variants if name != baseline),
         "|" + "---:|" * (2 * len(variants)),
     ]
-    for index, base in enumerate(groups["A0"]["fold_costs"]):
-        costs = (groups[name]["fold_costs"][index] for name in variants[1:])
+    for index, base in enumerate(groups[baseline]["fold_costs"]):
+        costs = (groups[name]["fold_costs"][index] for name in variants if name != baseline)
         lines.append(
             f"| {index + 1} | {base} |" + "".join(f" {cost} | {cost - base:+d} |" for cost in costs)
         )
@@ -378,13 +455,29 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
             f"各折入选的原始缺失标记数为 {trial['selected_indicators']}，"
             f"直方图衍生列数为 {trial['selected_histograms']}。至少一折须同时保留两类新增特征。",
         ]
+    if distance:
+        pair = groups["B2"]["against_b1"]
+        low, high = pair["paired_cost_interval"]
+        lines += [
+            "",
+            "## B2 与 B1 共同报警对比",
+            "",
+            f"B2 相对 B1 的误报差为 {pair['fp_delta']:+d}，漏报差为 {pair['fn_delta']:+d}，"
+            f"成本差为 {pair['cost_delta']:+d}，配对区间为 [{low:.2f}, {high:.2f}]。",
+            f"在同一批正例中，B2 纠正了 B1 的 {pair['corrected_fn']} 条漏报，"
+            f"又新增 {pair['introduced_fn']} 条漏报。正式验收的两项上限仍以 A2 为准。",
+        ]
     if boost:
         lines += [
             "",
             "## 提升树与 A2 误报上限",
             "",
-            "B0 用训练折中位数填补，B1 将相同入选列的缺失交给树处理。"
-            "主比较沿用固定成本网格。附加对照按本折 A2 的内层误报数限制候选，"
+            (
+                "B2 在 B1 的相同原始列上额外输入 28 列交叉拟合距离。两组均以成本与限误报门槛中的较高者判正。新增数为输入列数，不代表树一定使用该列。"
+                if distance
+                else "B0 用训练折中位数填补，B1 将相同入选列的缺失交给树处理。主比较沿用固定成本网格。"
+            ),
+            "限误报对照按本折 A2 的内层误报数限制候选，"
             "在满足预算的阈值中依次最小化漏报、误报和阈值。"
             "外层只验收，不调整模型或阈值。附加结果不参与主比较排名。",
             "",
@@ -393,8 +486,11 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
             "| 组别 | 阈值规则 | 误报 | 漏报 | 总分 | 两项达标 |",
             "|---|---|---:|---:|---:|---|",
         ]
-        for arm in ("B0", "B1"):
-            for rule, stats in (("原成本", groups[arm]), ("限误报", groups[arm]["limited"])):
+        for arm in candidates:
+            rules = [("原成本", original[arm]), ("限误报", original[arm]["limited"])]
+            if distance:
+                rules.append(("共同报警", groups[arm]))
+            for rule, stats in rules:
                 if not stats.get("feasible", True):
                     lines.append(f"| {arm} | {rule} | — | — | — | 无可行阈值 |")
                 else:
@@ -407,7 +503,7 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
             "| 组别 | 折 | 内层误报上限 | 内层误报 | 限误报阈值 | 外层误报 | 外层漏报 |",
             "|---|---:|---:|---:|---:|---:|---:|",
         ]
-        for arm in ("B0", "B1"):
+        for arm in candidates:
             limited = groups[arm]["limited"]
             if limited["feasible"]:
                 for fold, item in enumerate(limited["folds"], 1):
@@ -419,10 +515,10 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
         "",
         "## 主比较条件",
         "",
-        f"候选须降低总成本、在至少 {summary['min_winning_folds']} 折改善、累计漏报不增加、"
+        f"候选须相对 {baseline} 降低总成本、在至少 {summary['min_winning_folds']} 折改善、累计漏报不增加、"
         "配对区间上界低于零。特征组须保留新增特征，提升树还须满足 A2 的两项上限。"
         "合格候选依次按总成本、漏报数和组名升序排列。"
-        "没有合格候选时保留 A0。",
+        f"没有合格候选时保留 {baseline} 作为参照。",
         "",
         f"按类别重采样 {summary['bootstrap_samples']} 次，"
         f"给出 {summary['confidence']:.0%} 百分位区间，仅反映固定折外预测的抽样波动。",
@@ -439,8 +535,8 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
         "no_added_features": "新增特征均被筛除",
         "incomplete_combination": "没有一折同时保留两类特征",
     }
-    for name in variants[1:]:
-        comparison = groups[name]["comparison"]
+    for name in candidates if distance else variants[1:]:
+        comparison = groups[name]["against_a2" if distance else "comparison"]
         pct = comparison["cost_delta_pct"]
         change = "无定义" if pct is None else f"{pct:+.2f}%"
         low, high = comparison["paired_cost_interval"]
@@ -455,13 +551,13 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
         "",
         "## 逐样本错误变化",
         "",
-        "同一条样本由 A0 误判变为正确计作纠正，反向变化计作新增。两者相减可核对净变化。",
+        f"同一条样本由 {baseline} 误判变为正确计作纠正，反向变化计作新增。两者相减可核对净变化。",
         "",
         "| 组别 | 纠正漏报 | 新增漏报 | 纠正误报 | 新增误报 |",
         "|---|---:|---:|---:|---:|",
     ]
-    for name in variants[1:]:
-        pair = groups[name]["comparison"]
+    for name in candidates if distance else variants[1:]:
+        pair = groups[name]["against_a2" if distance else "comparison"]
         lines.append(
             f"| {name} | {pair['corrected_fn']} | {pair['introduced_fn']} | "
             f"{pair['corrected_fp']} | {pair['introduced_fp']} |"
@@ -493,7 +589,7 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
                 f"{_percent(rates['fn_rate'])} | {rates['negative']} | {counts['fp']} | "
                 f"{_percent(rates['fp_rate'])} |"
             )
-    _precision_recall_plot(directory, records, summary["outer_folds"], variants)
+    _precision_recall_plot(directory, records, summary["outer_folds"], variants, groups)
     fig = Figure(figsize=(10, 4), layout="constrained")
     left, right = fig.subplots(1, 2)
     positions = np.arange(1, summary["outer_folds"] + 1)

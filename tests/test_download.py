@@ -337,6 +337,58 @@ def test_header_only_kaggle_cache_is_replaced(tmp_path: Path, monkeypatch) -> No
     assert file.read_bytes() == b"Need_Maintenance\n0\n"
 
 
+def _write_overlapping_weeks(data: Path, second_copy: bytes) -> None:
+    data.mkdir(parents=True)
+    for part, shared in ((1, b"week-A"), (2, second_copy)):
+        with py7zr.SevenZipFile(data / f"VED_DynamicData_Part{part}.7z", "w") as archive:
+            archive.writestr(f"part-{part}".encode(), f"VED_{part}_week.csv")
+            archive.writestr(shared, "VED_3_week.csv")
+
+
+@pytest.mark.parametrize("hide_crc", [False, True])
+def test_conflicting_ved_volumes_leave_all_weeks_untouched(
+    tmp_path: Path, monkeypatch, hide_crc: bool
+) -> None:
+    data = tmp_path / "VED/Data"
+    _write_overlapping_weeks(data, b"week-B")
+    dynamic = data.parent / "DynamicData"
+    dynamic.mkdir()
+    old = {"VED_1_week.csv": b"old", "VED_3_week.csv": b"week-A", "notes.txt": b"keep"}
+    for name, body in old.items():
+        (dynamic / name).write_bytes(body)
+    if hide_crc:
+        # 两份同名周表等长，已有缓存恰好匹配第一卷。隐藏目录校验码后仍要比对解压内容。
+        metadata = py7zr.SevenZipFile.list
+
+        def without_crc(archive):
+            return [
+                SimpleNamespace(
+                    filename=item.filename,
+                    uncompressed=item.uncompressed,
+                    is_directory=item.is_directory,
+                )
+                for item in metadata(archive)
+            ]
+
+        monkeypatch.setattr(py7zr.SevenZipFile, "list", without_crc)
+    with pytest.raises(ValueError, match="冲突"):
+        download.extract_ved(data)
+    assert {p.name: p.read_bytes() for p in dynamic.iterdir()} == old
+
+
+def test_identical_ved_week_is_shared_without_losing_either_volume(tmp_path: Path) -> None:
+    data = tmp_path / "VED/Data"
+    _write_overlapping_weeks(data, b"week-A")
+    expected = {
+        "VED_1_week.csv": b"part-1",
+        "VED_2_week.csv": b"part-2",
+        "VED_3_week.csv": b"week-A",
+    }
+    for _ in range(2):
+        download.extract_ved(data)
+        assert {p.name: p.read_bytes() for p in (data.parent / "DynamicData").iterdir()} == expected
+
+
 def test_ved_repairs_partial_extraction_and_requires_both_parts(tmp_path: Path) -> None:
     data = tmp_path / "nested/data/VED/Data"
     data.mkdir(parents=True)

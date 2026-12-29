@@ -100,11 +100,14 @@ def adjustment_factor(
         raise ValueError("beta 必须是非负有限数")
     if len(clamp) != 2 or not all(_finite(v) and v > 0 for v in clamp):
         raise ValueError("周期系数区间必须包含两个有限正数")
-    upper = min(1.0, clamp[1]) if safety_floor else clamp[1]
-    if clamp[0] > upper:
+    lower, upper = float(clamp[0]), float(clamp[1])
+    if safety_floor:
+        upper = min(1.0, upper)
+    if lower > upper:
         raise ValueError("周期系数下限超过允许的上限")
-    factor = 1.0 + beta * (score - population_mean)
-    return min(max(factor, clamp[0]), upper)
+    # 评分可能来自 NumPy 无符号列，先转为 Python 浮点数再相减以保留差值方向。
+    factor = 1.0 + float(beta) * (float(score) - float(population_mean))
+    return min(max(factor, lower), upper)
 
 
 def recommend(

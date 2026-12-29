@@ -20,11 +20,33 @@ from omegaconf import DictConfig, OmegaConf
 
 from smart_maintenance.data.aps_features import HISTOGRAM_GROUPS, bin_names, derived_names
 from smart_maintenance.evaluate.metrics import find_cost_optimal_threshold
+from smart_maintenance.experiments.aps_distance import DISTANCE_COLUMNS
 from smart_maintenance.experiments.aps_report import scores
 from smart_maintenance.utils.io import atomic_output, load_json, save_json
 
 FOLD_FILES = ("model.joblib", "inner_oof.csv", "predictions.csv", "fold.json")
 REPORT_FILES = ("summary.json", "report.md", "comparison.png", "precision_recall.png")
+
+
+def training_path(path: Path, test: Path) -> Path:
+    """在打开文件或计算摘要前排除官方表及其指向相同文件的别名。"""
+    source = path.resolve()
+    canonical = "aps_failure_test_set.csv"
+    if path.name.casefold() == canonical or source.name.casefold() == canonical:
+        raise ValueError("禁止使用官方测试文件进行对照")
+    for other in (test, source.with_name(canonical)):
+        if source == other.resolve() or (other.is_file() and source.samefile(other)):
+            raise ValueError("禁止使用官方测试文件进行对照")
+    return source
+
+
+def distance_contract(seed: int) -> dict[str, Any]:
+    return {
+        "columns": list(DISTANCE_COLUMNS),
+        "required_bins": [name for group in HISTOGRAM_GROUPS for name in bin_names(group)],
+        "crossfit_folds": 3,
+        "random_state": seed,
+    }
 
 
 def digest_file(path: Path) -> str:
@@ -83,7 +105,9 @@ def identity(cfg: DictConfig, train_hash: str, splits: pd.DataFrame) -> dict[str
         for name in ("data", "model", "features", "evaluate", "ablation")
     }
     return {
-        "protocol": "aps-boost-v1" if cfg.ablation.boost else "aps-nested-v1",
+        "protocol": "aps-distance-v1"
+        if cfg.ablation.get("b2", False)
+        else ("aps-boost-v1" if cfg.ablation.boost else "aps-nested-v1"),
         "seed": cfg.seed,
         "config": config,
         "train_sha256": train_hash,
@@ -283,16 +307,20 @@ def read_fold_outputs(
         raise ValueError("折记录的组别或折号不匹配")
     if len(info["inner_features"]) != membership[train].nunique():
         raise ValueError("内层特征记录与折数不一致")
-    if variant in ("B0", "B1"):
+    if variant in ("B0", "B1", "B2"):
         devices = [info["fit_device"], *info["inner_fit_devices"]]
         if (
-            info["native_missing"] is not (variant == "B1")
+            info["native_missing"] is not (variant in ("B1", "B2"))
             or boost_params is None
             or digest_object(info.get("boost_fit_params")) != digest_object(boost_params)
             or len(devices) != len(info["inner_features"]) + 1
             or any(device.split(":")[0] != boost_params["device"] for device in devices)
         ):
             raise ValueError("提升树训练设备、参数或缺失处理方式不符")
+        if variant == "B2" and info.get("distance_features") != distance_contract(
+            boost_params["random_state"]
+        ):
+            raise ValueError("B2 分布距离特征与交叉拟合协议不一致")
     if not (
         info["train_rows"] == int(train.sum())
         and info["roundtrip"] is True
@@ -320,7 +348,7 @@ def read_fold_outputs(
         raise ValueError("折预测与已冻结划分、标签或阈值不一致")
     if scores(table, high_missing) != info["metrics"]:
         raise ValueError("外层折指标与逐行预测不一致")
-    if boost_params is not None and variant in ("A2", "B0", "B1"):
+    if boost_params is not None and variant in ("A2", "B0", "B1", "B2"):
         # 仅在内存保留已验真的内层记录。限误报阈值不接触外层标签。
         info["_inner_oof"] = inner
     return table, info

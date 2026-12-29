@@ -13,13 +13,16 @@ ROOT = Path(__file__).resolve().parents[1]
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Scania APS 特征对照实验")
     actions = parser.add_subparsers(dest="action", required=True)
-    joint = actions.add_parser("joint-review", help="单独授权后，冻结 A2 和 B1 共同报警并复评")
+    joint = actions.add_parser(
+        "joint-review", allow_abbrev=False, help="单独授权后，冻结 A2 和 B1 共同报警并复评"
+    )
     joint.add_argument("--boost-run", type=Path, required=True)
     joint.add_argument("--device", choices=("cpu", "cuda"), required=True)
     joint.add_argument("--official", action="store_true", required=True, help="显式使用官方评估表")
     misses = actions.add_parser("misses", help="只读比较历史四组共同漏报与提升树结果")
     misses.add_argument("--reference-run", required=True, type=Path)
     misses.add_argument("--boost-run", required=True, type=Path)
+    misses.add_argument("--b2-run", type=Path, help="追加核对 B2 对已固定困难样本的检出情况")
     misses.add_argument(
         "--profile", action="store_true", help="核对训练表并分析共同漏报的折外直方图形状"
     )
@@ -33,9 +36,11 @@ def main(argv: list[str] | None = None) -> None:
     for command in (check, development, official):
         command.add_argument("--include-a3", action="store_true", help="启用含 A3 的四组实验协议")
     for command in (check, development):
-        command.add_argument(
-            "--boost", action="store_true", help="运行 A0、A2、B0、B1 梯度提升对照"
+        mode = command.add_mutually_exclusive_group()
+        mode.add_argument(
+            "--b2", action="store_true", help="训练集对照 A0、A2、B1 和交叉拟合距离特征 B2"
         )
+        mode.add_argument("--boost", action="store_true", help="运行 A0、A2、B0、B1 梯度提升对照")
         command.add_argument("--device", choices=("cpu", "cuda"), help="仅指定提升树拟合设备")
     args = parser.parse_args(argv)
 
@@ -43,14 +48,22 @@ def main(argv: list[str] | None = None) -> None:
     if args.action == "misses":
         from smart_maintenance.experiments.aps_diagnostics import compare_misses
 
-        train_path = None
+        train_path = test_path = None
         if args.profile:
             from smart_maintenance.experiments.aps_ablation import load_experiment_config
 
-            train_path = Path(load_experiment_config(ROOT).data.train_path)
+            data = load_experiment_config(ROOT).data
+            train_path = Path(data.train_path)
+            test_path = Path(data.test_path)
         print(
             json.dumps(
-                compare_misses(args.reference_run, args.boost_run, train_path=train_path),
+                compare_misses(
+                    args.reference_run,
+                    args.boost_run,
+                    train_path=train_path,
+                    test_path=test_path,
+                    b2_run=args.b2_run,
+                ),
                 ensure_ascii=False,
                 indent=2,
                 allow_nan=False,
@@ -76,11 +89,17 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.include_a3:
         cfg.ablation.include_a3 = True
+    if getattr(args, "b2", False):
+        from omegaconf import open_dict
+
+        with open_dict(cfg.ablation):
+            cfg.ablation.b2 = True
+        cfg.ablation.boost = True
     if getattr(args, "boost", False):
         cfg.ablation.boost = True
     if getattr(args, "device", None):
         if not cfg.ablation.boost:
-            parser.error("--device 仅用于 --boost")
+            parser.error("--device 仅用于 --boost 或 --b2")
         cfg.ablation.boost_device = args.device
     if args.action == "preflight":
         print(json.dumps(preflight(cfg, args.resume), ensure_ascii=False, indent=2))

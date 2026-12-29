@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 from smart_maintenance.recommend.policy import (
@@ -31,6 +32,20 @@ def test_gentle_driver_extends_interval() -> None:
 def test_aggressive_driver_shortens_interval() -> None:
     """激进驾驶应缩短周期."""
     assert adjustment_factor(0.5, 0.1, 0.5) < 1.0
+
+
+def test_unsigned_scores_preserve_direction_and_clamp_before_recommendation() -> None:
+    low, high = np.uint8(0), np.uint8(1)
+    # 0 - 1 应为 -1。回绕到 255 会错误地把低分车辆的保养周期延长。
+    assert adjustment_factor(0.25, low, high) == 0.75
+    assert adjustment_factor(0.25, high, low) == 1.25
+    assert adjustment_factor(np.uint8(2), low, high) == 0.7
+    assert adjustment_factor(np.uint8(2), high, low) == 1.3
+    assert adjustment_factor(np.uint8(2), high, low, safety_floor=True) == 1.0
+    schedule = ModuleSchedule("demo", 10000, 12, beta=0.25)
+    result = recommend(schedule, low, PolicyConfig(population_mean_score=high), 7500, 0)
+    assert result.adjusted_interval_km == 7500 and result.adjusted_interval_months == 9
+    assert result.due and result.due_reason == "km"
 
 
 def test_average_driver_unchanged() -> None:

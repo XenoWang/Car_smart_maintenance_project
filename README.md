@@ -128,6 +128,19 @@ python -X utf8 scripts/run_aps_experiments.py misses --reference-run "历史四�
 - `misses` 只在两次对照都完成后读取可信归档。它核对文件摘要、行号与分折，按内层折外概率重算成本阈值、A2 预算和提升树限误报阈值，再检查外层决策、分数、两次对照的逐行标签和 A0、A2 复现情况。字段 `joint` 是 B1 在历史样本上同时超过或等于两个阈值的结果，供回顾分析。名单不参与训练或选阈值。
 - 加 `--profile` 后另读本地配置指定的训练表，首先核对训练文件摘要，再计算七组归一化直方图的分布差异。参照原型只使用所在外层折以外的有效行。搬运距离和对称卡方距离均以到负类的距离减到正类的距离，正值表示更接近正类。没有可用组时留空。该诊断借鉴 [Gondek 等的 APS 研究](https://doi.org/10.1007/978-3-319-46349-0_36)，不会变更预测。
 
+### B2 分布距离实验
+
+```powershell
+python -X utf8 scripts/run_aps_experiments.py preflight --b2 --device cuda
+python -X utf8 scripts/run_aps_experiments.py compare --b2 --device cuda
+python -X utf8 scripts/run_aps_experiments.py preflight --b2 --device cuda --resume "B2 运行目录"
+python -X utf8 scripts/run_aps_experiments.py misses --reference-run "历史四组目录" --boost-run "历史提升树目录" --b2-run "B2 运行目录"
+```
+
+独立选项 `--b2` 使用 A0、A2、B1、B2 四组。B2 保留 B1 的原始字段和缺失处理，增加七组直方图分别到负类和正类原型的搬运距离与对称卡方距离，共 28 列。每次模型拟合内部另做三折交叉拟合，按位置随机划分，训练行只与其他折构造的原型比较。验证和推理仅使用该模型训练部分的原型。分箱不完整、零总量或该类无有效原型时，对应的距离留空。
+
+主报告对 B1、B2 使用共同报警，即在每折取成本门槛与限误报门槛的较大值。两组分别与同表 A2 比较误报和漏报，另报 B2 相对 B1 的配对变化。`summary.json` 中 `groups.B2.joint` 保存主结果，`limited` 保存限误报结果，组的顶层指标及逐折模型仍对应原成本门槛。查看历史困难样本时，`misses` 先按旧归档固定名单，再核对训练表、分折、对照复现和 B1 漂移。该名单不参与模型拟合、门槛选择或自动发布。该实验不打开官方测试表。
+
 ### B1 共同报警复评
 
 仅在另获官方复评授权后执行 `python -X utf8 scripts/run_aps_experiments.py joint-review --boost-run "提升树运行目录" --device cuda --official`。设备须与原对照一致。程序先核验历史运行，再仅用完整训练表、相同内层划分重训 A2 和 B1。共同报警取 B1 成本网格阈值与按 A2 预算所得阈值的较大值。若无可行阈值，评估前停止。

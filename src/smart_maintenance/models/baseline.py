@@ -15,7 +15,7 @@ from sklearn.preprocessing import OneHotEncoder
 from smart_maintenance.data.aps_features import bin_names, histogram_features
 from smart_maintenance.data.features import selected_columns
 from smart_maintenance.data.preprocessing import category_name, category_values
-from smart_maintenance.evaluate.metrics import decision_threshold
+from smart_maintenance.evaluate.metrics import decision_threshold, require_real_input
 
 
 class BaselineFeatures(TransformerMixin, BaseEstimator):
@@ -146,7 +146,11 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
         if getattr(self, "native_missing_", False):
             # 筛选仍基于训练折中位数矩阵。仅在选列完成后把缺失交还给树处理。
             # _inputs 已按训练时的原始列重排。整数列名的编码名由列位置决定。
-            numeric = frame.astype(float).set_axis(self.encoded_columns_, axis="columns")
+            raw = require_real_input(frame, "原生缺失输入")
+            if raw.dtype.kind == "O":
+                # 单条预测时只含 pd.NA 的字段常被推断为 object，不能直接转浮点。
+                raw = np.where(pd.isna(raw), np.nan, raw)
+            numeric = pd.DataFrame(raw, index=frame.index, columns=self.encoded_columns_, dtype=float)
             return numeric.loc[:, self.selected_columns_]
         return self.encoder_.transform(frame).loc[:, self.selected_columns_]
 

@@ -11,7 +11,12 @@ from omegaconf import OmegaConf
 
 from smart_maintenance.data.loaders import load_aps_table
 from smart_maintenance.data.preprocessing import binarize_target
-from smart_maintenance.experiments.aps_report import error_counts, summarize, variants_for
+from smart_maintenance.experiments.aps_report import (
+    error_counts,
+    joint_predictions,
+    summarize,
+    variants_for,
+)
 from smart_maintenance.experiments.aps_shapes import shape_diagnostics
 from smart_maintenance.experiments.aps_store import (
     FOLD_FILES,
@@ -20,6 +25,7 @@ from smart_maintenance.experiments.aps_store import (
     digest_file,
     digest_object,
     read_fold_outputs,
+    training_path,
     verify,
 )
 from smart_maintenance.pipeline import aps_threshold_grid
@@ -93,6 +99,22 @@ def _read_predictions(
             pd.concat(folds, ignore_index=True).sort_values("row_id").reset_index(drop=True)
         )
     computed = summarize(tables, results, opts, manifest["seed"])
+    # f5c6b2e 以前的首版提升树报告有时会将超限的附加结果标为 eligible。
+    # 只允许已知旧版的这一处降级，原文件不改，其他字段仍须逐项相同。
+    if (
+        manifest["protocol"] == "aps-boost-v1"
+        and manifest["source_sha256"]
+        == "ee57756eaf940e3b55b3cd866a0c861d92ede88107318445dc7871b646745f53"
+    ):
+        for name in ("B0", "B1"):
+            old = summary["groups"][name]["limited"]
+            fresh = computed["groups"][name]["limited"]
+            if (
+                not fresh["within_limits"]
+                and fresh.get("against_a2", {}).get("status") == "over_budget"
+                and old.get("against_a2", {}).get("status") == "eligible"
+            ):
+                old["against_a2"]["status"] = "over_budget"
     if computed != summary:
         raise ValueError("归档汇总、限误报阈值或指标与逐折重算不一致")
     return manifest, tables, computed
@@ -150,8 +172,67 @@ def _shape_profile(
     }
 
 
+def _compare_distance(
+    directory: Path,
+    prior: dict[str, Any],
+    original: dict[str, pd.DataFrame],
+    prior_joint: pd.Series,
+    hard: pd.Series,
+) -> dict[str, Any]:
+    manifest, trials, report = _read_predictions(directory.resolve(), ("A0", "A2", "B1", "B2"))
+    if any(manifest[key] != prior[key] for key in ("train_sha256", "splits_sha256")):
+        raise ValueError("B2 的训练表或划分不一致")
+    for arm in ("A0", "A2"):
+        if not original[arm].equals(trials[arm]):
+            raise ValueError(f"B2 的 {arm} 对照未复现")
+    reference = trials["A2"]
+    positive = reference["label"].eq(1)
+    baseline = reference["prediction"].eq(1)
+    groups = report["groups"]
+    paired = {
+        name: joint_predictions(trials[name], groups[name]["limited"]) for name in ("B1", "B2")
+    }
+    b1_hit = paired["B1"]["prediction"].eq(1)
+    result: dict[str, Any] = {
+        "run_id": manifest["run_id"],
+        "cohort_ids": reference.loc[hard, "row_id"].tolist(),
+        "b1_scores_reproduced": original["B1"].equals(trials["B1"]),
+        "b1_decisions_changed": int((b1_hit != prior_joint).sum()),
+        "outcomes": {},
+    }
+    # 先锁定历史子集，再按行号回看候选，绝不在本轮重新筛选困难样本。
+    for name, table in paired.items():
+        grid = trials[name]["prediction"].eq(1)
+        limits = {
+            i: item["threshold"] for i, item in enumerate(groups[name]["limited"]["folds"], 1)
+        }
+        limited = table["probability"].ge(table["fold"].map(limits))
+        for mode, hit in (
+            ("grid", grid),
+            ("limited", limited),
+            ("joint", table["prediction"].eq(1)),
+        ):
+            counts = error_counts(table.assign(prediction=hit.astype(int)))
+            result["outcomes"][f"{name}_{mode}"] = {
+                **counts,
+                "within_limits": counts["fp"] <= groups["A2"]["fp"]
+                and counts["fn"] <= groups["A2"]["fn"],
+                "recovered_ids": table.loc[hard & hit, "row_id"].tolist(),
+                "remaining_ids": table.loc[hard & ~hit, "row_id"].tolist(),
+                "new_misses_vs_a2": int((positive & baseline & ~hit).sum()),
+                "new_misses_vs_b1_joint": int((positive & b1_hit & ~hit).sum()),
+                "corrected_misses_vs_b1_joint": int((positive & ~b1_hit & hit).sum()),
+            }
+    return result
+
+
 def compare_misses(
-    reference_run: Path, boost_run: Path, *, train_path: Path | None = None
+    reference_run: Path,
+    boost_run: Path,
+    *,
+    train_path: Path | None = None,
+    test_path: Path | None = None,
+    b2_run: Path | None = None,
 ) -> dict[str, Any]:
     old, controls, _ = _read_predictions(reference_run.resolve(), ("A0", "A1", "A2", "A3"))
     new, trials, summary = _read_predictions(boost_run.resolve(), ("A0", "A2", "B0", "B1"))
@@ -222,6 +303,9 @@ def compare_misses(
         "remaining_ids": trial.loc[common & ~joint, "row_id"].tolist(),
     }
     if train_path is not None:
+        train_path = training_path(
+            train_path, test_path or train_path.with_name("aps_failure_test_set.csv")
+        )
         result["shape_profile"] = _shape_profile(
             train_path,
             new["train_sha256"],
@@ -231,4 +315,7 @@ def compare_misses(
             joint,
             cutoff,
         )
+    if b2_run is not None:
+        hard = common & trial["probability"].lt(limits)
+        result["b2"] = _compare_distance(b2_run, new, trials, joint, hard)
     return result

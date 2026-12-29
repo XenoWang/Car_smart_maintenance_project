@@ -1,4 +1,4 @@
-"""仅用于折外诊断的 APS 直方图形状距离，不参与模型拟合或阈值选择。"""
+"""APS 直方图形状距离与独立的折外诊断。"""
 
 from __future__ import annotations
 
@@ -28,6 +28,23 @@ def _distances(rows: np.ndarray, prototype: np.ndarray) -> tuple[np.ndarray, np.
     return emd, 0.5 * terms.sum(axis=1)
 
 
+def _ratios(frame: pd.DataFrame, group: str) -> np.ndarray:
+    """在填补之前检查原始分箱，整组无效的行保留缺失。"""
+    for name in bin_names(group):
+        if name not in frame:
+            raise ValueError(f"缺少 APS 直方图字段 {name}")
+        if pd.api.types.infer_dtype(frame[name], skipna=True) not in {
+            "integer",
+            "floating",
+            "mixed-integer-float",
+            "decimal",
+            "empty",
+        }:
+            raise ValueError(f"直方图字段 {name} 必须为实数计数")
+    features = histogram_features(frame, (group,))
+    return features[derived_names(group)[1:]].to_numpy(dtype=float)
+
+
 def shape_diagnostics(frame: pd.DataFrame, labels: pd.Series, folds: pd.Series) -> pd.DataFrame:
     """返回每行到负类原型的距离减去到正类原型的距离，正数表示更接近正类。
 
@@ -52,19 +69,7 @@ def shape_diagnostics(frame: pd.DataFrame, labels: pd.Series, folds: pd.Series) 
     count = np.zeros(len(frame), dtype=int)
     margins = np.zeros((len(frame), 2), dtype=float)
     for group in HISTOGRAM_GROUPS:
-        for name in bin_names(group):
-            if name not in frame:
-                raise ValueError(f"缺少 APS 直方图字段 {name}")
-            if pd.api.types.infer_dtype(frame[name], skipna=True) not in {
-                "integer",
-                "floating",
-                "mixed-integer-float",
-                "decimal",
-                "empty",
-            }:
-                raise ValueError(f"直方图字段 {name} 必须为实数计数")
-        features = histogram_features(frame, (group,))
-        ratios = features[derived_names(group)[1:]].to_numpy(dtype=float)
+        ratios = _ratios(frame, group)
         valid = np.isfinite(ratios).all(axis=1)
         for fold in folds.unique():
             held_out = membership == fold

@@ -38,7 +38,7 @@ def _check_pair(left: Labels, right: Labels | Scores) -> None:
 
 
 def _binary(values: Labels, size: int | None = None) -> np.ndarray:
-    labels = np.asarray(values)
+    labels = require_real_input(values, "标签")
     if labels.ndim != 1 or not labels.size or (size is not None and labels.size != size):
         raise ValueError("标签必须是非空、等长的一维序列")
     if pd.isna(labels).any() or not np.isin(labels, [0, 1]).all():
@@ -48,6 +48,9 @@ def _binary(values: Labels, size: int | None = None) -> np.ndarray:
 
 def require_real_input(values: object, field: str) -> np.ndarray:
     """拒绝会丢失虚部或被解释成底层时间刻度的值，不改变数值类型。"""
+    # np.asarray 会丢弃 MaskedArray 的掩码，暴露被遮蔽的底层值。
+    if isinstance(values, np.ma.MaskedArray) and np.ma.is_masked(values):
+        raise ValueError(f"{field}不能包含被掩码遮蔽的值")
     raw = np.asarray(values)
     invalid = (complex, np.complexfloating, date, time, timedelta, np.datetime64, np.timedelta64)
     if raw.dtype.kind in "cMm" or (

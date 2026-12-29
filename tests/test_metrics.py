@@ -22,6 +22,36 @@ def test_maintenance_cost_exact() -> None:
     assert cost == pytest.approx(10 + 500)
 
 
+def test_masked_values_cannot_be_exposed_as_labels_probabilities_or_thresholds() -> None:
+    # 底层值都是合法数值，丢弃掩码会把缺失标签当真值，甚至选中被遮蔽的阈值。
+    labels = np.ma.array([0, 1], mask=[False, True])
+    scores = np.ma.array([0.25, 0.75], mask=[False, True])
+    with pytest.raises(ValueError, match="掩码"):
+        maintenance_cost(labels, [0, 1])
+    with pytest.raises(ValueError, match="掩码"):
+        maintenance_cost([0, 1], labels)
+    with pytest.raises(ValueError, match="掩码"):
+        classification_summary([0, 1], [0, 1], scores)
+    with pytest.raises(ValueError, match="掩码"):
+        expected_calibration_error([0, 1], scores)
+    with pytest.raises(ValueError, match="掩码"):
+        find_cost_optimal_threshold([0, 1], scores)
+    with pytest.raises(ValueError, match="掩码"):
+        find_cost_optimal_threshold([0, 1], [0.25, 0.75], thresholds=scores)
+
+
+def test_unmasked_arrays_retain_binary_cost_and_threshold_semantics() -> None:
+    labels = np.ma.array([0, 1], mask=False)
+    scores = np.ma.array([0.25, 0.75], mask=False)
+    predictions = np.ma.array([1, 0], mask=False)
+    grid = np.ma.array([0.25, 0.75], mask=False)
+    # 阈值 0.25 多一次误报，阈值 0.75 恰好正确分离。两箱各自偏差 0.25。
+    assert find_cost_optimal_threshold(labels, scores, thresholds=grid) == (0.75, 0.0)
+    assert maintenance_cost(labels, predictions) == (510, 1, 1)
+    assert expected_calibration_error(labels, scores, n_bins=2) == 0.25
+    assert classification_summary(labels, predictions, scores)["roc_auc"] == 1.0
+
+
 def test_perfect_prediction_zero_cost() -> None:
     y = [0, 1, 0, 1]
     cost, n_fp, n_fn = maintenance_cost(y, y)

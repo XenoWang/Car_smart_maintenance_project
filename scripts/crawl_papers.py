@@ -249,7 +249,7 @@ def same_work(existing: Record, item: Record, *, exact_version: bool) -> bool:
 
 
 def _find_match(records: list[Record], item: Record, *, exact_version: bool) -> Record | None:
-    """先在全部候选中核对稳定标识。题名相同但有歧义时保留独立记录。"""
+    """第一阶段只核对稳定标识，避免同名作品抢占后续的精确匹配。"""
     if exact_version:
         return next((r for r in records if same_work(r, item, exact_version=True)), None)
     if item["doi"]:
@@ -263,13 +263,15 @@ def _find_match(records: list[Record], item: Record, *, exact_version: bool) -> 
                 record, item, exact_version=False
             ):
                 return record
-    title = normalized(item["title"])
-    if not title:
-        return None
-    candidates = [r for r in records if normalized(r["title"]) == title]
-    if len(candidates) == 1 and same_work(candidates[0], item, exact_version=False):
-        return candidates[0]
     return None
+
+
+def _combine_matches(target: Record, other: Record) -> None:
+    for source in other["sources"]:
+        if source not in target["sources"]:
+            target["sources"].append(source)
+    for topic, score in other["topics"].items():
+        target["topics"][topic] = max(score, target["topics"].get(topic, 0))
 
 
 def _link_preprint(records: list[Record], published: Record, identifier: str) -> None:
@@ -281,16 +283,12 @@ def _link_preprint(records: list[Record], published: Record, identifier: str) ->
         if len(matches) != 1 or matches[0]["doi"] or "selected" in matches[0]["topics"]:
             return
         preprint = matches[0]
-        for source in preprint["sources"]:
-            if source not in published["sources"]:
-                published["sources"].append(source)
-        for topic, score in preprint["topics"].items():
-            published["topics"][topic] = max(score, published["topics"].get(topic, 0))
+        _combine_matches(published, preprint)
         records.remove(preprint)
     published["arxiv_id"] = identifier
 
 
-def merge(records: list[Record], item: Record, topic: str, source: str, score: int) -> None:
+def _merge_by_id(records: list[Record], item: Record, topic: str, source: str, score: int) -> None:
     """Prefer published metadata and preserve the preprint link when a work overlaps."""
     record = _find_match(records, item, exact_version=topic == "selected")
     if record is not None:
@@ -310,6 +308,56 @@ def merge(records: list[Record], item: Record, topic: str, source: str, score: i
     if source not in record["sources"]:
         record["sources"].append(source)
     record["topics"][topic] = max(score, record["topics"].get(topic, 0))
+
+
+class _TitlePair(dict[str, Any]):
+    """保留两条独立来源供增量合并时还原，来源对象不写入结果字段。"""
+
+    def __init__(self, first: Record, second: Record) -> None:
+        super().__init__(second if "crossref" in second["sources"] else first)
+        self.parts = (first, second)
+        self["doi"] = first["doi"] or second["doi"]
+        self["arxiv_id"] = first["arxiv_id"] or second["arxiv_id"]
+        self["sources"] = first["sources"].copy()
+        self["topics"] = first["topics"].copy()
+        _combine_matches(self, second)
+
+
+def _merge_titles(records: list[Record]) -> list[Record]:
+    """第二阶段仅合并唯一的一对同题名、无稳定标识冲突的候选。"""
+    positions: dict[str, list[int]] = {}
+    for index, record in enumerate(records):
+        title = normalized(record["title"])
+        if title:
+            positions.setdefault(title, []).append(index)
+    resolved: list[Record | None] = list(records)
+    for group in positions.values():
+        if len(group) != 2:
+            continue
+        i, j = group
+        first, second = records[i], records[j]
+        if (
+            "selected" in first["topics"]
+            or "selected" in second["topics"]
+            or (first["doi"] and second["doi"])
+            or (first["arxiv_id"] and second["arxiv_id"])
+        ):
+            continue
+        resolved[i] = _TitlePair(first, second)
+        resolved[j] = None
+    return [record for record in resolved if record is not None]
+
+
+def merge(records: list[Record], item: Record, topic: str, source: str, score: int) -> None:
+    """增量调用仍立即返回合并结果。新证据到达时先撤销仅凭题名的匹配。"""
+    identified: list[Record] = []
+    for record in records:
+        if isinstance(record, _TitlePair):
+            identified.extend(record.parts)
+        else:
+            identified.append(record)
+    _merge_by_id(identified, item, topic, source, score)
+    records[:] = _merge_titles(identified)
 
 
 def select(records: list[Record], topics: list[str], limit: int) -> list[Record]:
@@ -486,7 +534,7 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                     score = relevance(item, topic)
                     if score and args.since <= item["year"] <= now.year and item["title"]:
-                        merge(records, item, name, source, score)
+                        _merge_by_id(records, item, name, source, score)
                         hits += 1
                 info["matched"] = hits
                 print(f"{source}/{name}: {hits}/{info['received']}", flush=True)
@@ -504,6 +552,8 @@ def main(argv: list[str] | None = None) -> int:
                 info["error"] = reason
                 report["errors"].append(f"{source}/{name} {reason}")
                 print(report["errors"][-1], flush=True)
+    if args.reading_list is None and not args.arxiv_ids:
+        records = [dict(record) for record in _merge_titles(records)]
     report["unique_matches"] = len(records)
     report["papers"] = select(records, list(report["topics"]), args.limit)
     has_response = any("matched" in q for q in report["queries"])

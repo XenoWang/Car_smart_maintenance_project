@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 from omegaconf import DictConfig, OmegaConf, open_dict
 from sklearn.model_selection import StratifiedKFold
-from sklearn.pipeline import Pipeline
+from sklearn.pipeline import FeatureUnion, Pipeline
 from sklearn.utils.class_weight import compute_sample_weight
 
 from smart_maintenance.config import load_config
@@ -21,6 +21,7 @@ from smart_maintenance.data.aps_features import HISTOGRAM_GROUPS, histogram_feat
 from smart_maintenance.data.loaders import load_aps_table
 from smart_maintenance.data.preprocessing import binarize_target
 from smart_maintenance.evaluate.metrics import find_cost_optimal_threshold
+from smart_maintenance.experiments.aps_distance import DISTANCE_COLUMNS, DistanceFeatures
 from smart_maintenance.experiments.aps_report import (
     FoldRecords,
     scores,
@@ -32,6 +33,7 @@ from smart_maintenance.experiments.aps_store import (
     REPORT_FILES,
     boost_parameters,
     digest_file,
+    distance_contract,
     exclusive_run,
     identity,
     new_directory,
@@ -39,6 +41,7 @@ from smart_maintenance.experiments.aps_store import (
     read_fold,
     save_table,
     seal,
+    training_path,
     verify,
 )
 from smart_maintenance.models.baseline import BaselineFeatures, ClassificationBaseline
@@ -168,11 +171,7 @@ def split_plan(labels: pd.Series, outer: int, inner: int, seed: int) -> pd.DataF
 def _plan(cfg: DictConfig) -> tuple[pd.DataFrame, pd.Series, pd.DataFrame, dict[str, Any]]:
     _validate_config(cfg)
     opt = cfg.ablation
-    path = Path(cfg.data.train_path).resolve()
-    if path.name.casefold() == "aps_failure_test_set.csv" or (
-        Path(cfg.data.train_path).absolute() == Path(cfg.data.test_path).absolute()
-    ):
-        raise ValueError("禁止使用官方测试文件进行对照")
+    path = training_path(Path(cfg.data.train_path), Path(cfg.data.test_path))
     fingerprint = digest_file(path)
     frame, labels = _read_samples(path, opt.expected_train_rows, opt.expected_features)
     if int(labels.sum()) != opt.expected_train_positives or digest_file(path) != fingerprint:
@@ -189,7 +188,9 @@ def _prepare(
     return run, key, frame, labels, splits
 
 
-def _feature_record(features: BaselineFeatures) -> dict[str, Any]:
+def _feature_record(features: BaselineFeatures | FeatureUnion) -> dict[str, Any]:
+    if isinstance(features, FeatureUnion):
+        features = features.named_transformers["raw"]
     generated = [f"numeric__{name}" for name in features.derived_columns_]
     if features.add_indicator:
         # APS 的数值列均在前，SimpleImputer 只在末尾附加训练时实际生成的标记。
@@ -225,7 +226,7 @@ def _process_peak() -> int | None:
 def _train_estimator(
     cfg: DictConfig, variant: str, frame: pd.DataFrame, labels: pd.Series
 ) -> tuple[Pipeline, dict[str, Any]]:
-    if variant not in ("B0", "B1"):
+    if variant not in ("B0", "B1", "B2"):
         estimator = build_classifier(
             cfg,
             add_indicator=variant in ("A1", "A3"),
@@ -243,16 +244,25 @@ def _train_estimator(
 
     params = boost_parameters(cfg)
     classifier = XGBClassifier(**params)
-    features = BaselineFeatures(
+    raw = BaselineFeatures(
         cfg.data.missing_threshold,
         cfg.features.min_variance,
         cfg.features.corr_threshold,
-        native_missing=variant == "B1",
+        native_missing=variant in ("B1", "B2"),
     )
+    features: BaselineFeatures | FeatureUnion = raw
+    if variant == "B2":
+        # FeatureUnion 在 fit 阶段调用各自的 fit_transform，推理时只调用 transform。
+        distances = DistanceFeatures(n_splits=3, random_state=cfg.model.random_state)
+        features = FeatureUnion([("raw", raw), ("distances", distances)])
     estimator = Pipeline([("features", features), ("boost", classifier)])
     weights = compute_sample_weight("balanced", labels)
     estimator.fit(frame, labels, boost__sample_weight=weights)
     booster = classifier.get_booster()
+    if variant == "B2" and booster.num_features() != len(raw.selected_columns_) + len(
+        DISTANCE_COLUMNS
+    ):
+        raise ValueError("B2 原始列与分布距离列未完整进入模型")
     actual = json.loads(booster.save_config())["learner"]["generic_param"]["device"]
     if (
         actual.split(":")[0] != params["device"]
@@ -264,7 +274,12 @@ def _train_estimator(
     return estimator, {
         "boost_fit_params": params,
         "fit_device": actual,
-        "native_missing": variant == "B1",
+        "native_missing": variant in ("B1", "B2"),
+        **(
+            {"distance_features": distance_contract(cfg.model.random_state)}
+            if variant == "B2"
+            else {}
+        ),
     }
 
 
@@ -449,7 +464,7 @@ def _fold_records(
     if boost_params is not None:
         for fold in range(1, cfg.ablation.outer_folds + 1):
             completed = [
-                loaded[name, fold][1] for name in ("A0", "B0", "B1") if (name, fold) in loaded
+                loaded[name, fold][1] for name in ("A0", "B0", "B1", "B2") if (name, fold) in loaded
             ]
             for info in completed[1:]:
                 if any(

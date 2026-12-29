@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import filecmp
 import inspect
 import os
 import re
@@ -16,7 +17,7 @@ import urllib.request
 import zipfile
 import zlib
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from io import TextIOWrapper
 from itertools import chain
 from pathlib import Path, PureWindowsPath
@@ -360,32 +361,64 @@ def extract_ved(data_dir: Path | None = None) -> None:
     out_dir = data_dir.parent / "DynamicData"
     import py7zr
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for part in parts:
-        print(f"  [un7z] {part.name}")
-        with py7zr.SevenZipFile(part) as archive:
-            weeks = [
-                item for item in archive.list()
-                if re.fullmatch(r"VED_\d+_week\.csv", item.filename)
-                and not item.is_directory and not getattr(item, "is_symlink", False)
-            ]
+    # 先收齐两卷目录。CRC 不同可以提前拒绝，相同时仍须核对实际内容。
+    with ExitStack() as stack:
+        volumes: list[tuple[py7zr.SevenZipFile, dict[str, tuple[int, int | None]]]] = []
+        seen: dict[str, tuple[int, int | None]] = {}
+        shared: set[str] = set()
+        for part in parts:
+            print(f"  [un7z] {part.name}")
+            archive = stack.enter_context(py7zr.SevenZipFile(part))
+            weeks: dict[str, tuple[int, int | None]] = {}
+            for item in archive.list():
+                name = item.filename
+                if (
+                    not re.fullmatch(r"VED_\d+_week\.csv", name)
+                    or item.is_directory
+                    or getattr(item, "is_symlink", False)
+                ):
+                    continue
+                if name in weeks:
+                    raise ValueError(f"{part.name} 内周表重名: {name}")
+                size, crc = item.uncompressed, getattr(item, "crc32", None)
+                if name in seen:
+                    old_size, old_crc = seen[name]
+                    if size != old_size or (None not in (crc, old_crc) and crc != old_crc):
+                        raise ValueError(f"VED 分卷中的同名周表内容冲突: {name}")
+                    shared.add(name)
+                weeks[name] = seen[name] = (size, crc)
             if not weeks:
                 raise ValueError(f"{part.name} 未包含周表")
-            missing = [
-                item for item in weeks
-                if not _matches_member(
-                    out_dir / item.filename, item.uncompressed, getattr(item, "crc32", None)
-                )
+            volumes.append((archive, weeks))
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        staged: dict[str, Path] = {}
+        for archive, weeks in volumes:
+            targets = [
+                name
+                for name, metadata in weeks.items()
+                if name in shared or not _matches_member(out_dir / name, *metadata)
             ]
-            if not missing:
+            if not targets:
                 continue
-            with TemporaryDirectory(dir=out_dir) as tmp:
-                archive.extract(path=tmp, targets=[item.filename for item in missing])
-                for item in missing:
-                    source = Path(tmp) / item.filename
-                    if not _matches_member(source, item.uncompressed, getattr(item, "crc32", None)):
-                        raise ValueError(f"{item.filename} 解压不完整")
-                    source.replace(out_dir / item.filename)
+            folder = Path(stack.enter_context(TemporaryDirectory(dir=out_dir)))
+            archive.extract(path=folder, targets=targets)
+            for name in targets:
+                source = folder / name
+                if not _matches_member(source, *weeks[name]):
+                    raise ValueError(f"{name} 解压不完整")
+                if name in staged:
+                    if not filecmp.cmp(staged[name], source, shallow=False):
+                        raise ValueError(f"VED 分卷中的同名周表内容冲突: {name}")
+                else:
+                    staged[name] = source
+
+        # 任何分卷不完整或内容冲突时都还没有替换旧周表。
+        for name, source in staged.items():
+            target = out_dir / name
+            if name in shared and target.is_file() and filecmp.cmp(source, target, shallow=False):
+                continue
+            source.replace(target)
 
 
 def download_all(only: list[str] | None = None, skip: list[str] | None = None) -> list[str]:

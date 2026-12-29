@@ -92,6 +92,23 @@ def test_a1_indicator_is_fitted_only_on_retained_training_columns() -> None:
     assert observed.to_numpy().tolist() == [[3, 3.5, 0], [3, 3.5, 1]]
 
 
+def test_native_missing_single_object_row_preserves_order_and_rejects_lossy_values() -> None:
+    train = pd.DataFrame({"left": [1, 3, 5, 7], "right": [8, 4, 9, 2]})
+    model = BaselineFeatures(0.5, 0, 1, native_missing=True).fit(train, np.array([0, 0, 1, 1]))
+    # 推理时一整列仅含 pd.NA，必须保留原生缺失，不填入训练中位数 4。
+    probe = pd.DataFrame({"right": [12], "left": [pd.NA]}, index=[43], dtype=object)
+    actual = model.transform(probe)
+    assert actual.index.tolist() == [43]
+    assert actual.columns.tolist() == ["numeric__left", "numeric__right"]
+    np.testing.assert_array_equal(actual.to_numpy(dtype=float), [[np.nan, 12.0]])
+    assert probe.at[43, "left"] is pd.NA
+    for value in (pd.Timestamp("2026-01-01"), pd.Timedelta(days=1), 3 + 4j):
+        bad = probe.copy()
+        bad.at[43, "left"] = value
+        with pytest.raises(ValueError, match="实数"):
+            model.transform(bad)
+
+
 def test_native_missing_restores_integer_feature_order_after_selection(tmp_path: Path) -> None:
     # 列名与位置无关，居中的常量列会被筛除。预测时保留训练顺序和真实缺失。
     train = pd.DataFrame(

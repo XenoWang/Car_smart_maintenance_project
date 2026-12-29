@@ -259,6 +259,62 @@ def _check_joint_review(cfg, run, data, monkeypatch):
         )
 
 
+def _check_b2(entry, cfg, reference, run, monkeypatch, original, capsys):
+    # 用实际 CPU 提升树检查输入维数、完整归档及跨版本回看。该合成表仅 1 个可变原始字段。
+    armed = cfg.copy()
+    seen = []
+
+    def count_inputs(self, X, y, **kwargs):
+        seen.append((len(X), X.shape[1]))
+        if X.shape[1] == 29:
+            # 所有分箱均匀，距正负类原型都应为零。
+            np.testing.assert_array_equal(np.asarray(X)[:, 1:], np.zeros((len(X), 28)))
+        return original(self, X, y, **kwargs)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(experiment, "load_experiment_config", lambda root: armed)
+        scope.setattr(XGBClassifier, "fit", count_inputs)
+        capsys.readouterr()
+        entry(["preflight", "--b2", "--device", "cpu"])
+        plan = json.loads(capsys.readouterr().out)
+        assert plan["total_fits"] == 24 and plan["folds"][0]["pending"] == ["A0", "A2", "B1", "B2"]
+        with pytest.raises(ValueError, match="身份"):
+            experiment.preflight(armed, run)
+        entry(["compare", "--b2", "--device", "cpu"])
+        (current,) = [
+            p for p in Path(cfg.ablation.output_dir).iterdir() if p not in (run, reference)
+        ]
+        assert seen == [(25, 1), (25, 1), (50, 1)] * 2 + [(25, 29), (25, 29), (50, 29)] * 2
+        assert experiment.compare(armed, current) == current and len(seen) == 12
+        assert experiment.preflight(armed, current)["report_verified"]
+        assert not Path(cfg.data.test_path).exists()
+        assert "B2 与 B1" in (current / "report.md").read_text(encoding="utf-8")
+        summary = json.loads((current / "summary.json").read_bytes())
+        assert summary["groups"]["B2"]["added_selected"] == [28, 28]
+        assert summary["groups"]["B2"]["joint"]["against_b1"]["cost_delta"] == 0
+        check = compare_misses(reference, run, b2_run=current)["b2"]
+        assert check["b1_scores_reproduced"] and check["b1_decisions_changed"] == 0
+        assert set(check["outcomes"]) == {
+            f"{arm}_{mode}" for arm in ("B1", "B2") for mode in ("grid", "limited", "joint")
+        }
+        assert check["outcomes"]["B2_joint"] == check["outcomes"]["B1_joint"]
+        folder = current / "B2/fold-01"
+        model = joblib.load(folder / "model.joblib")
+        rows = pd.read_csv(folder / "predictions.csv", float_precision="round_trip")
+        probe = pd.read_csv(cfg.data.train_path).drop(columns="class").iloc[rows["row_id"]]
+        assert model.predict(probe.iloc[:, ::-1]).tolist() == rows["prediction"].tolist()
+        mark = folder / "complete.json"
+        info = folder / "fold.json"
+        meta = json.loads(info.read_bytes())
+        meta["distance_features"]["crossfit_folds"] = 1
+        info.write_text(json.dumps(meta), encoding="utf-8")
+        digest = json.loads(mark.read_bytes())
+        digest["files"]["fold.json"] = hashlib.sha256(info.read_bytes()).hexdigest()
+        mark.write_text(json.dumps(digest), encoding="utf-8")
+        with pytest.raises(ValueError, match="分布距离"):
+            experiment.preflight(armed, current)
+
+
 def test_boost_fold_weights_and_reproducible_miss_report(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("SM_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("MPLCONFIGDIR", str(tmp_path / "mpl"))
@@ -334,6 +390,11 @@ def test_boost_fold_weights_and_reproducible_miss_report(tmp_path, monkeypatch, 
         & set(report["outcomes"]["B1_limited"]["recovered_ids"])
     )
     _reject_inconsistent_archives(cfg, reference, run)
+    _check_b2(entry, cfg, reference, run, monkeypatch, original, capsys)
+    alias = path.parent / "copy.csv"
+    alias.hardlink_to(path)
+    with pytest.raises(ValueError, match="官方测试"):
+        compare_misses(reference, run, train_path=path, test_path=alias)
     with pytest.raises(ValueError, match="训练表"):
         compare_misses(reference, run, train_path=run / "splits.csv")
     assert set(report["outcomes"]) == {"B0_grid", "B1_grid", "B0_limited", "B1_limited"}
