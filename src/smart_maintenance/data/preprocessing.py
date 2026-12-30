@@ -31,10 +31,16 @@ def report_missing(df: pd.DataFrame) -> pd.Series:
     return df.isna().mean().sort_values(ascending=False)
 
 
+def validate_missing_threshold(threshold: float) -> None:
+    """预处理和分类器沿用同一闭区间，拒绝布尔值。"""
+    numeric = isinstance(threshold, Real) and not isinstance(threshold, bool)
+    if not numeric or not 0 <= threshold <= 1:
+        raise ValueError("缺失率阈值必须在 [0, 1] 内")
+
+
 def drop_high_missing(df: pd.DataFrame, threshold: float = 0.5) -> pd.DataFrame:
     """剔除缺失率超过 threshold 的列."""
-    if isinstance(threshold, bool) or not isinstance(threshold, Real) or not 0 <= threshold <= 1:
-        raise ValueError("缺失率阈值必须在 [0, 1] 内")
+    validate_missing_threshold(threshold)
     dropped = report_missing(df)
     keep = dropped[dropped <= threshold].index
     removed = set(df.columns) - set(keep)

@@ -16,7 +16,7 @@ import subprocess
 import urllib.request
 import zipfile
 import zlib
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterator
 from contextlib import ExitStack, contextmanager
 from io import TextIOWrapper
 from itertools import chain
@@ -353,8 +353,12 @@ def _matches_member(path: Path, size: int, crc: int | None) -> bool:
     return checksum == crc
 
 
-def _check_week_targets(directory: Path, names: Iterable[str]) -> None:
+def _check_week_targets(directory: Path, names: Collection[str]) -> None:
     """整批排除目录、链接等冲突，避免后卷失败时仅更新了前卷。"""
+    from smart_maintenance.data.loaders import validate_ved_week_names
+
+    existing = (path.name for path in directory.glob("VED_*_week.csv"))
+    validate_ved_week_names(chain(names, existing))
     for name in names:
         target = directory / name
         try:

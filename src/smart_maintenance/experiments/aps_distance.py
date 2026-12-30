@@ -1,4 +1,4 @@
-"""B2 全局距离与 B3 分层距离。训练行交叉拟合，推理复用训练全集的原型。"""
+"""B2 全局距离、B3 分层距离与 B4 加权分层距离。训练行交叉拟合。"""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ B3_COLUMNS = DISTANCE_COLUMNS + LOCAL_DISTANCE_COLUMNS
 STRATIFY_COLUMN = "aa_000"
 STRATA_QUANTILES = (0.5, 0.95)
 MIN_SUPPORT = 5
+PRIOR_SUPPORT = 5
 _N_STRATA = len(STRATA_QUANTILES) + 1
 
 
@@ -34,7 +35,7 @@ def _check_frame(frame: pd.DataFrame) -> None:
 
 def _stratify_values(frame: pd.DataFrame) -> np.ndarray:
     if STRATIFY_COLUMN not in frame:
-        raise ValueError(f"B3 缺少分层字段 {STRATIFY_COLUMN}")
+        raise ValueError(f"缺少分层字段 {STRATIFY_COLUMN}")
     column = frame[STRATIFY_COLUMN]
     observed = column.notna().to_numpy(dtype=bool)
     values = np.full(len(frame), np.nan)
@@ -76,13 +77,24 @@ def _strata(values: np.ndarray, edges: np.ndarray) -> np.ndarray:
 
 
 def _local(
-    rows: np.ndarray, source: np.ndarray, strata: np.ndarray, prototype: np.ndarray
+    rows: np.ndarray,
+    source: np.ndarray,
+    strata: np.ndarray,
+    prototype: np.ndarray,
+    *,
+    adaptive: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     # 逐组、逐类计数，分层字段缺失的训练行只影响全局原型。
     support = np.bincount(strata[source & (strata >= 0)], minlength=_N_STRATA)
     local = np.tile(prototype, (_N_STRATA, 1))
-    for layer in np.flatnonzero(support >= MIN_SUPPORT):
-        local[layer] = _prototype(rows[source & (strata == layer)])
+    for layer in np.flatnonzero(support >= (1 if adaptive else MIN_SUPPORT)):
+        center = _prototype(rows[source & (strata == layer)])
+        if adaptive:
+            # B4 在计算距离前混合分布。无局部观测的层保留同组同类的全局原型。
+            n = int(support[layer])
+            weight = n / (n + PRIOR_SUPPORT)
+            center = prototype + weight * (center - prototype)
+        local[layer] = center
     return local, support
 
 
@@ -111,16 +123,23 @@ class DistanceFeatures(TransformerMixin, BaseEstimator):
     """每组原始分箱分别计算到负类和正类的搬运距离与对称卡方距离。"""
 
     def __init__(
-        self, n_splits: int = 3, random_state: int = 42, *, stratified: bool = False
+        self,
+        n_splits: int = 3,
+        random_state: int = 42,
+        *,
+        stratified: bool = False,
+        adaptive: bool = False,
     ) -> None:
         self.n_splits = n_splits
         self.random_state = random_state
         self.stratified = stratified
+        self.adaptive = adaptive
 
     def __setstate__(self, state: dict[str, object]) -> None:
         # 早期 B2 产物没有分层参数，保留原有列契约及 sklearn 的克隆能力。
         state.setdefault("stratified", False)
         state.setdefault("stratified_", False)
+        state.setdefault("adaptive", False)
         super().__setstate__(state)
 
     def _learn(self, X: pd.DataFrame, y: pd.Series | np.ndarray, result: np.ndarray | None) -> None:
@@ -144,6 +163,8 @@ class DistanceFeatures(TransformerMixin, BaseEstimator):
             raise ValueError("交叉拟合需要有效的整数随机种子")
         if not isinstance(self.stratified, bool):
             raise ValueError("stratified 必须是布尔值")
+        if not isinstance(self.adaptive, bool) or (self.adaptive and not self.stratified):
+            raise ValueError("adaptive 必须是布尔值，且仅可在分层模式下启用")
         values = _stratify_values(X) if self.stratified else None
         edges = _edges(values) if values is not None else None
         strata = _strata(values, edges) if values is not None and edges is not None else None
@@ -176,7 +197,7 @@ class DistanceFeatures(TransformerMixin, BaseEstimator):
                     and local_support is not None
                 ):
                     local_prototypes[index, label], local_support[index, label] = _local(
-                        rows, source, strata, prototypes[index, label]
+                        rows, source, strata, prototypes[index, label], adaptive=self.adaptive
                     )
                 if result is None:
                     continue
@@ -186,7 +207,9 @@ class DistanceFeatures(TransformerMixin, BaseEstimator):
                         continue
                     global_fold = _prototype(rows[train])
                     local = (
-                        _local(rows, train, layers, global_fold)[0] if layers is not None else None
+                        _local(rows, train, layers, global_fold, adaptive=self.adaptive)[0]
+                        if layers is not None
+                        else None
                     )
                     _project(
                         result,
@@ -223,7 +246,7 @@ class DistanceFeatures(TransformerMixin, BaseEstimator):
         local_prototypes = None
         if self.stratified_:
             if self.stratum_edges_ is None or self.local_prototypes_ is None:
-                raise ValueError("B3 缺少已拟合的分层边界或原型")
+                raise ValueError("缺少已拟合的分层边界或原型")
             strata = _strata(_stratify_values(X), self.stratum_edges_)
             local_prototypes = self.local_prototypes_
         result = np.full((len(X), len(columns)), np.nan)

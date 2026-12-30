@@ -12,13 +12,13 @@ import seaborn as sns
 
 from smart_maintenance.config import load_config
 from smart_maintenance.data.loaders import VEHICLE_TARGET, load_vehicle_maintenance
-from smart_maintenance.data.preprocessing import report_missing
-
-sns.set_theme(style="whitegrid", palette="muted")
+from smart_maintenance.data.preprocessing import report_missing, validated_drop_columns
 
 # %%
 cfg = load_config(["data=vehicle_maintenance"])
+excluded = validated_drop_columns(cfg.data.drop_columns)
 df = load_vehicle_maintenance(cfg.data.path, target=cfg.data.target)
+sns.set_theme(style="whitegrid", palette="muted")
 print(f"shape: {df.shape}")
 df.head()
 
@@ -40,9 +40,7 @@ report_missing(df).head(10)
 
 # %%
 # 数值特征分布 (按目标分组)
-predictors = df.drop(
-    columns=[cfg.data.target, VEHICLE_TARGET, *cfg.data.drop_columns], errors="ignore"
-)
+predictors = df.drop(columns=[cfg.data.target, VEHICLE_TARGET, *excluded], errors="ignore")
 num_cols = predictors.select_dtypes("number").columns
 fig, axes = plt.subplots(max(1, math.ceil(len(num_cols) / 4)), 4, figsize=(16, 10))
 for ax, col in zip(axes.flat, num_cols, strict=False):  # 子图数可能多于列数

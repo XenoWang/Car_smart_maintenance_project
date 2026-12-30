@@ -147,6 +147,34 @@ def test_ved_rejects_duplicate_raw_signals_before_alias_merge(field: str) -> Non
         ved_trip_samples(pd.concat([raw, raw[[field]]], axis=1))
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("Timestamp(ms)", 200 + 1j, "实数"),
+        ("Timestamp(ms)", pd.Timedelta(milliseconds=200), "实数"),
+        ("Vehicle Speed[km/h]", pd.Timestamp("2026-01-01"), "实数"),
+        ("Engine RPM[RPM]", 900 + 1j, "实数"),
+        ("Timestamp(ms)", pd.NA, "缺失"),
+        ("Vehicle Speed[km/h]", pd.NA, "缺失"),
+    ],
+)
+def test_ved_trip_samples_reject_lossy_or_missing_inputs(field, value, message) -> None:
+    raw = pd.DataFrame(
+        {
+            "VehId": 1,
+            "Trip": 1,
+            "Timestamp(ms)": [0, 200],
+            "Vehicle Speed[km/h]": 36,
+            "Engine RPM[RPM]": 900,
+            "Absolute Load[%]": 30,
+            "OAT[DegC]": 10,
+        }
+    )
+    raw[field] = pd.Series([raw.at[0, field], value], dtype=object)
+    with pytest.raises(ValueError, match=message):
+        ved_trip_samples(raw)
+
+
 def test_ved_week_limit_is_numeric(tmp_path: Path) -> None:
     header = "VehId,Trip,Timestamp(ms),Vehicle Speed[km/h],Engine RPM[RPM],Absolute Load[%],OAT[DegC]\n"
     for week in [10, 2, 1]:
@@ -154,6 +182,11 @@ def test_ved_week_limit_is_numeric(tmp_path: Path) -> None:
             header + f"1,{week},0,0,800,30,12\n", encoding="ascii"
         )
     assert load_ved_dynamic(tmp_path, weeks=2)["Trip"].tolist() == [1, 2]
+    # 第 10 周的别名不在前两周内，不能被切片掩盖。
+    (tmp_path / "VED_010_week.csv").write_bytes((tmp_path / "VED_10_week.csv").read_bytes())
+    for weeks in (2, None):
+        with pytest.raises(ValueError, match="周号冲突"):
+            load_ved_dynamic(tmp_path, weeks=weeks)
 
 
 def test_ved_validates_each_week_before_combining(tmp_path: Path) -> None:

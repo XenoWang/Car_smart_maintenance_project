@@ -24,6 +24,7 @@ def main(argv: list[str] | None = None) -> None:
     misses.add_argument("--boost-run", required=True, type=Path)
     misses.add_argument("--b2-run", type=Path, help="追加核对 B2 对已固定困难样本的检出情况")
     misses.add_argument("--b3-run", type=Path, help="追加核对 B3 对已固定困难样本的检出情况")
+    misses.add_argument("--b4-run", type=Path, help="核对 B4 和 N1 两组独立实验的漏报去向")
     misses.add_argument(
         "--neighbors", action="store_true", help="仅用训练表分析历史困难样本的折外邻域"
     )
@@ -41,6 +42,9 @@ def main(argv: list[str] | None = None) -> None:
         command.add_argument("--include-a3", action="store_true", help="启用含 A3 的四组实验协议")
     for command in (check, development):
         mode = command.add_mutually_exclusive_group()
+        mode.add_argument(
+            "--b4", action="store_true", help="同折比较 A0、A2、B1、B2、B3、B4 和独立邻域组 N1"
+        )
         mode.add_argument("--b3", action="store_true", help="比较 A0、A2、B1、B2、B3 分层多原型")
         mode.add_argument(
             "--b2", action="store_true", help="训练集对照 A0、A2、B1 和交叉拟合距离特征 B2"
@@ -69,6 +73,7 @@ def main(argv: list[str] | None = None) -> None:
                     test_path=test_path,
                     b2_run=args.b2_run,
                     b3_run=args.b3_run,
+                    b4_run=args.b4_run,
                     neighbors=args.neighbors,
                 ),
                 ensure_ascii=False,
@@ -96,11 +101,13 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.include_a3:
         cfg.ablation.include_a3 = True
-    if getattr(args, "b2", False) or getattr(args, "b3", False):
+    if any(getattr(args, key, False) for key in ("b2", "b3", "b4")):
         from omegaconf import open_dict
 
         with open_dict(cfg.ablation):
-            if args.b3:
+            if args.b4:
+                cfg.ablation.b4 = True
+            elif args.b3:
                 cfg.ablation.b3 = True
             else:
                 cfg.ablation.b2 = True
@@ -109,7 +116,7 @@ def main(argv: list[str] | None = None) -> None:
         cfg.ablation.boost = True
     if getattr(args, "device", None):
         if not cfg.ablation.boost:
-            parser.error("--device 仅用于 --boost、--b2 或 --b3")
+            parser.error("--device 仅用于 --boost、--b2、--b3 或 --b4")
         cfg.ablation.boost_device = args.device
     if args.action == "preflight":
         print(json.dumps(preflight(cfg, args.resume), ensure_ascii=False, indent=2))

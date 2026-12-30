@@ -15,6 +15,8 @@ from smart_maintenance.experiments.aps_budget import choose_budget_threshold
 from smart_maintenance.utils.io import atomic_output, save_json
 
 VARIANTS = ("A0", "A1", "A2")
+NATIVE_ARMS = ("B1", "B2", "B3", "B4", "N1")
+BOOST_ARMS = ("B0", *NATIVE_ARMS)
 FoldRecords = dict[tuple[str, int], tuple[pd.DataFrame, dict[str, Any]]]
 
 
@@ -31,6 +33,11 @@ def variants_for(options: DictConfig) -> tuple[str, ...]:
     b3 = options.get("b3", False)
     if not isinstance(b3, bool) or (b3 and (b2 or not boost)):
         raise ValueError("b3 必须为布尔值，且只用于独立分层提升树协议")
+    b4 = options.get("b4", False)
+    if not isinstance(b4, bool) or (b4 and (b2 or b3 or not boost)):
+        raise ValueError("b4 只能作为独立提升树协议启用")
+    if b4:
+        return ("A0", "A2", *NATIVE_ARMS)
     if b3:
         return ("A0", "A2", "B1", "B2", "B3")
     if b2:
@@ -194,7 +201,7 @@ def _distance_summary(
     tables: dict[str, pd.DataFrame], groups: dict[str, Any], options: DictConfig, seed: int
 ) -> None:
     joint = {}
-    for arm in ("B1", "B2", "B3"):
+    for arm in NATIVE_ARMS:
         if arm not in groups:
             continue
         group = groups[arm]
@@ -221,7 +228,7 @@ def _distance_summary(
             "against_a2": pair,
             "within_limits": ok,
         }
-        for reference in ("B1", "B2"):
+        for reference in ("B1", "B2", "B3"):
             if reference == arm or reference not in joint:
                 continue
             change = paired_comparison(joint[reference], decisions, options, seed)
@@ -283,7 +290,7 @@ def summarize(
                     sorted(set(base["features"]["selected"]) - set(trial["features"]["selected"]))
                 )
             paired["baseline_features_removed_by_fold"] = lost_columns
-            if name in ("B0", "B1", "B2", "B3"):
+            if name in BOOST_ARMS:
                 for base_fold, trial_fold in zip(results["A0"], folds, strict=True):
                     if (
                         base_fold["features"] != trial_fold["features"]
@@ -300,8 +307,9 @@ def summarize(
                 groups[name]["limited"] = _limited_comparison(
                     tables["A2"], table, results["A2"], folds, options, seed
                 )
-                if name in ("B2", "B3"):
-                    counts = [len(row["distance_features"]["columns"]) for row in folds]
+                if name in ("B2", "B3", "B4", "N1"):
+                    field = "density_features" if name == "N1" else "distance_features"
+                    counts = [len(row[field]["columns"]) for row in folds]
                     groups[name]["added_generated"] = counts
                     groups[name]["added_selected"] = counts
                     groups[name]["mean_selected"] += float(np.mean(counts))
@@ -356,9 +364,13 @@ def _precision_recall_plot(
     """各折单独画曲线，只标出内层已确定的决策点，绝不据外层曲线重新选阈值。"""
     from matplotlib.figure import Figure
 
-    fig = Figure(figsize=(4.4 * len(variants), 5), layout="constrained")
-    axes = fig.subplots(1, len(variants), sharey=True)
-    for name, axis in zip(variants, axes, strict=True):
+    nrows = 2 if len(variants) > 5 else 1
+    ncols = (len(variants) + nrows - 1) // nrows
+    fig = Figure(figsize=(4.4 * ncols, 5 * nrows), layout="constrained")
+    axes = fig.subplots(nrows, ncols, squeeze=False).ravel()
+    for unused in axes[len(variants) :]:
+        unused.remove()
+    for name, axis in zip(variants, axes[: len(variants)], strict=True):
         for fold in range(1, outer_folds + 1):
             table, info = records[name, fold]
             metrics = info["metrics"]
@@ -390,7 +402,8 @@ def _precision_recall_plot(
         axis.legend(
             loc="upper center", bbox_to_anchor=(0.5, -0.18), ncols=2, fontsize=8, frameon=False
         )
-    axes[0].set_ylabel("Precision")
+    for axis in axes[::ncols]:
+        axis.set_ylabel("Precision")
     fig.suptitle("Held-out precision and recall  |  Dots mark decisions fixed on inner folds")
     with atomic_output(directory / "precision_recall.png") as path:
         fig.savefig(path, dpi=150)
@@ -415,11 +428,13 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
     }
     variants = tuple(groups)
     boost = "B1" in original
-    candidates = tuple(name for name in original if name.startswith("B"))
+    candidates = tuple(name for name in original if name in BOOST_ARMS)
     comparable = tuple(name for name in candidates if name in groups)
     baseline = "A2" if distance else "A0"
     lines = [
-        "# APS 分层多原型对照 · 共同报警"
+        "# APS 自适应原型与邻域密度独立对照"
+        if "B4" in original
+        else "# APS 分层多原型对照 · 共同报警"
         if "B3" in original
         else (
             "# APS 分布距离对照 · B1 与 B2 采用共同报警" if distance else "# APS 训练集嵌套交叉验证"
@@ -487,9 +502,12 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
             f"直方图衍生列数为 {trial['selected_histograms']}。至少一折须同时保留两类新增特征。",
         ]
     if distance:
-        for name, ref in (("B2", "B1"), ("B3", "B1"), ("B3", "B2")):
-            if name not in groups or ref not in groups:
-                continue
+        for name, ref in (
+            (arm, reference)
+            for arm in comparable
+            for reference in ("B1", "B2", "B3")
+            if f"against_{reference.lower()}" in groups[arm]
+        ):
             pair = groups[name][f"against_{ref.lower()}"]
             low, high = pair["paired_cost_interval"]
             lines += [
@@ -505,6 +523,12 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
         lines += [
             "",
             "B3 保留 B2 的全局距离，再增加 28 列同层距离。按训练部分 aa_000 的中位数和第 95 百分位分层，有效支持不足 5 条则回退至同类全局原型。",
+        ]
+    if "B4" in original:
+        lines += [
+            "",
+            "B4 按各层各组各类的有效支持数 n 对局部原型赋权 n/(n+5)，余量赋给全局原型。",
+            "N1 单独在 B1 上增加原始字段和直方图两种邻域的距离与正例比例，不使用 B2 至 B4 的原型。",
         ]
     if boost:
         lines += [
@@ -629,7 +653,7 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
                 f"{_percent(rates['fp_rate'])} |"
             )
     _precision_recall_plot(directory, records, summary["outer_folds"], variants, groups)
-    fig = Figure(figsize=(10, 4), layout="constrained")
+    fig = Figure(figsize=(max(10, 2.2 * len(variants)), 4.6), layout="constrained")
     left, right = fig.subplots(1, 2)
     positions = np.arange(1, summary["outer_folds"] + 1)
     width = 0.8 / len(variants)
@@ -638,8 +662,8 @@ def write_report(directory: Path, summary: dict[str, Any], records: FoldRecords)
         left.bar(positions + offset, groups[name]["fold_costs"], width=width * 0.96, label=name)
     left.set(xlabel="Outer fold", ylabel="APS cost", title="Held-out cost by fold")
     left.set_xticks(positions)
-    left.legend(loc="upper center", ncols=len(variants))
-    left.margins(y=0.22)
+    left.legend(loc="upper center", ncols=min(4, len(variants)), fontsize=8, columnspacing=1.1)
+    left.margins(y=0.28)
     positive = [10 * groups[name]["fp"] for name in variants]
     right.bar(variants, positive, label="10 x FP")
     bars = right.bar(

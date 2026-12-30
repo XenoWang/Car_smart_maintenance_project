@@ -13,6 +13,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from smart_maintenance.evaluate.metrics import require_real_input
+
 # 行为事件阈值 (领域经验值, 可按车型/场景调整)
 ACCEL_THRESHOLD = 3.0  # 急加速阈值 (km/h/s)
 BRAKE_THRESHOLD = -3.0  # 急减速阈值 (km/h/s)
@@ -38,12 +40,20 @@ def _event_count(mask: np.ndarray) -> int:
     return int(np.count_nonzero(np.diff(mask.astype(int), prepend=0) == 1))
 
 
+def _signal_values(frame: pd.DataFrame, field: str) -> np.ndarray:
+    """先拒绝有损转换，再将对象列中的缺测统一为浮点缺失。"""
+    raw = require_real_input(frame, field)
+    if raw.dtype.kind == "O":
+        raw = np.where(pd.isna(raw), np.nan, raw)
+    return raw.astype(float, copy=False)
+
+
 def _trip_features(g: pd.DataFrame, dt_s: float | None) -> pd.Series:
     """相邻采样点间按平均速度积分，状态取区间起点，末点不外推。"""
     g = g.sort_values("t", kind="stable")
     speed = g["speed_kmh"].to_numpy(dtype=float)
     # 按行程转换可空信号，避免复制整张周表。整段缺测时保留空统计量。
-    signals = g[["rpm", "load", "ambient_temp"]].to_numpy(dtype=float, na_value=np.nan)
+    signals = _signal_values(g[["rpm", "load", "ambient_temp"]], "车辆信号")
     if np.isinf(signals).any():
         raise ValueError("车辆信号不能包含无穷值")
     rpm = signals[:, 0]
@@ -97,7 +107,7 @@ def build_driving_features(trips: pd.DataFrame, dt_s: float | None = None) -> pd
         not isinstance(dt_s, Real) or isinstance(dt_s, bool) or not isfinite(dt_s) or dt_s <= 0
     ):
         raise ValueError("固定采样间隔必须是有限正数")
-    samples = trips[["t", "speed_kmh"]].to_numpy(dtype=float)
+    samples = _signal_values(trips[["t", "speed_kmh"]], "时间和车速")
     if not np.isfinite(samples).all() or (samples < 0).any():
         raise ValueError("时间和车速必须是非负有限数")
 
@@ -171,7 +181,12 @@ def selected_columns(
     """只从本训练折推导保留列，供后续样本复用。"""
     if not X_train.index.equals(y_train.index):
         raise ValueError("特征选择的标签索引必须与样本一致")
-    if not 0 <= corr_threshold <= 1 or not np.isfinite(min_variance) or min_variance < 0:
+    if (
+        any(isinstance(v, bool) or not isinstance(v, Real) for v in (corr_threshold, min_variance))
+        or not 0 <= corr_threshold <= 1
+        or not isfinite(min_variance)
+        or min_variance < 0
+    ):
         raise ValueError("相关阈值必须在 [0, 1] 内，方差下限必须为非负有限数")
     kept = X_train.columns[X_train.var() > min_variance].tolist()
     if not kept:

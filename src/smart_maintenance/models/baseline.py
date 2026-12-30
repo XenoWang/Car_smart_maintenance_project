@@ -14,7 +14,11 @@ from sklearn.preprocessing import OneHotEncoder
 
 from smart_maintenance.data.aps_features import bin_names, histogram_features
 from smart_maintenance.data.features import selected_columns
-from smart_maintenance.data.preprocessing import category_name, category_values
+from smart_maintenance.data.preprocessing import (
+    category_name,
+    category_values,
+    validate_missing_threshold,
+)
 from smart_maintenance.evaluate.metrics import decision_threshold, require_real_input
 
 
@@ -75,8 +79,7 @@ class BaselineFeatures(TransformerMixin, BaseEstimator):
             raise ValueError("分类标签必须是与样本等长的非空一维序列")
         if pd.isna(target).any() or not np.isin(target, [0, 1]).all():
             raise ValueError("分类标签必须为 0 或 1")
-        if not 0 <= self.missing_threshold <= 1:
-            raise ValueError("缺失率阈值必须在 [0, 1] 内")
+        validate_missing_threshold(self.missing_threshold)
         raw = X.columns
         derived: list[str] = []
         if self.histogram_groups:

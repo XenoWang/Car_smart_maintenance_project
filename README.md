@@ -156,6 +156,21 @@ python -X utf8 scripts/run_aps_experiments.py misses --reference-run "历史四�
 
 `--neighbors` 对上轮限误报规则仍漏掉的固定样本做只读诊断，不参与训练。邻居仅取其他外层折。原始字段按训练部分的经验分位数比较，只用双方都有记录的非常量列，至少覆盖一半有效列。形状距离采用至少四组共同可用直方图的平均搬运距离。每路返回前 20 条邻居、前 20 和 100 条中的正例数、最近正例名次及同分情况。候选不足时不补齐，距离相同时按原始行号排序。两路距离的绝对值不可直接比较。
 
+### B4 自适应原型与 N1 邻域密度独立对照
+
+```powershell
+python -X utf8 scripts/run_aps_experiments.py preflight --b4 --device cuda
+python -X utf8 scripts/run_aps_experiments.py compare --b4 --device cuda
+python -X utf8 scripts/run_aps_experiments.py preflight --b4 --device cuda --resume "本轮运行目录"
+python -X utf8 scripts/run_aps_experiments.py misses --reference-run "历史四组目录" --boost-run "历史提升树目录" --b4-run "本轮运行目录" --profile
+```
+
+`--b4` 对照 A0、A2、B1、B2、B3、B4 和 N1。仅用训练表，沿用相同的五个外层折、内层三折选阈值和共同报警规则。主结果见 `groups.B4.joint` 和 `groups.N1.joint`。A2 是误报和漏报上限，另按相同行号与 B1、B2、B3 逐一比较。已完成的旧实验仍按原协议读取，新版源码请新建运行。
+
+- B4 的输入列与 B3 相同。每个层、每个直方图组、每个类别单独计算有效样本数 n，用 n/(n+5) 作为局部原型权重，再与同一训练部分的全局原型混合。分层字段缺失或层内没有有效样本时回退到全局原型。
+- N1 使用 B1 的原始特征加 10 个邻域特征，不与原型距离叠加。原始字段经验分位数和直方图形状两路分别提取最近正负例距离、负减正的距离差、前 20 和 100 名实际邻居中的正例比例。距离覆盖不足时保留缺失。训练行的参照库和分位数仅来自其他交叉拟合子折，验证和预测采用所属模型的完整训练参照库。历史困难名单仅用于事后分析。
+- N1 以 CPU 分块计算距离，提升树可使用 CUDA。精确搜索随参照行数增加而变慢。**N1 模型含训练参照值、分布及对应标签**，文件较大，请将其视同训练数据，仅保存在受信任的本机目录。
+
 ### B1 共同报警复评
 
 仅在另获官方复评授权后执行 `python -X utf8 scripts/run_aps_experiments.py joint-review --boost-run "提升树运行目录" --device cuda --official`。设备须与原对照一致。程序先核验历史运行，再仅用完整训练表、相同内层划分重训 A2 和 B1。共同报警取 B1 成本网格阈值与按 A2 预算所得阈值的较大值。若无可行阈值，评估前停止。

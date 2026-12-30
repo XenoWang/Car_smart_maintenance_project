@@ -21,6 +21,7 @@ from smart_maintenance.data.aps_features import HISTOGRAM_GROUPS, histogram_feat
 from smart_maintenance.data.loaders import load_aps_table
 from smart_maintenance.data.preprocessing import binarize_target
 from smart_maintenance.evaluate.metrics import find_cost_optimal_threshold
+from smart_maintenance.experiments.aps_density import DENSITY_COLUMNS, DensityFeatures
 from smart_maintenance.experiments.aps_distance import (
     B3_COLUMNS,
     DISTANCE_COLUMNS,
@@ -28,6 +29,8 @@ from smart_maintenance.experiments.aps_distance import (
     DistanceFeatures,
 )
 from smart_maintenance.experiments.aps_report import (
+    BOOST_ARMS,
+    NATIVE_ARMS,
     FoldRecords,
     scores,
     summarize,
@@ -37,6 +40,7 @@ from smart_maintenance.experiments.aps_report import (
 from smart_maintenance.experiments.aps_store import (
     REPORT_FILES,
     boost_parameters,
+    density_contract,
     digest_file,
     distance_contract,
     exclusive_run,
@@ -183,8 +187,8 @@ def _plan(cfg: DictConfig) -> tuple[pd.DataFrame, pd.Series, pd.DataFrame, dict[
     if int(labels.sum()) != opt.expected_train_positives or digest_file(path) != fingerprint:
         raise ValueError("训练正例数不符或读取期间训练文件已变化")
     splits = split_plan(labels, opt.outer_folds, cfg.evaluate.oof_folds, cfg.seed)
-    if opt.get("b3", False) and STRATIFY_COLUMN not in frame:
-        raise ValueError(f"B3 缺少分层字段 {STRATIFY_COLUMN}")
+    if "B3" in variants_for(opt) and STRATIFY_COLUMN not in frame:
+        raise ValueError(f"分层实验缺少字段 {STRATIFY_COLUMN}")
     if "B2" in variants_for(opt):
         # 每次内层拟合仍要为距离特征独立交叉拟合三折。
         for fold in range(1, opt.outer_folds + 1):
@@ -241,7 +245,7 @@ def _process_peak() -> int | None:
 def _train_estimator(
     cfg: DictConfig, variant: str, frame: pd.DataFrame, labels: pd.Series
 ) -> tuple[Pipeline, dict[str, Any]]:
-    if variant not in ("B0", "B1", "B2", "B3"):
+    if variant not in BOOST_ARMS:
         estimator = build_classifier(
             cfg,
             add_indicator=variant in ("A1", "A3"),
@@ -263,29 +267,44 @@ def _train_estimator(
         cfg.data.missing_threshold,
         cfg.features.min_variance,
         cfg.features.corr_threshold,
-        native_missing=variant in ("B1", "B2", "B3"),
+        native_missing=variant in NATIVE_ARMS,
     )
     features: BaselineFeatures | FeatureUnion = raw
-    if variant in ("B2", "B3"):
+    if variant in ("B2", "B3", "B4"):
         # FeatureUnion 在 fit 阶段调用各自的 fit_transform，推理时只调用 transform。
         distances = DistanceFeatures(
-            n_splits=3, random_state=cfg.model.random_state, stratified=variant == "B3"
+            n_splits=3,
+            random_state=cfg.model.random_state,
+            stratified=variant in ("B3", "B4"),
+            adaptive=variant == "B4",
         )
         features = FeatureUnion([("raw", raw), ("distances", distances)])
+    elif variant == "N1":
+        density = DensityFeatures(n_splits=3, random_state=cfg.model.random_state)
+        features = FeatureUnion([("raw", raw), ("density", density)])
     estimator = Pipeline([("features", features), ("boost", classifier)])
     weights = compute_sample_weight("balanced", labels)
     estimator.fit(frame, labels, boost__sample_weight=weights)
     booster = classifier.get_booster()
     extra: dict[str, Any] = {}
-    if variant in ("B2", "B3"):
-        expected = B3_COLUMNS if variant == "B3" else DISTANCE_COLUMNS
+    if variant in ("B2", "B3", "B4", "N1"):
+        expected = (
+            DENSITY_COLUMNS
+            if variant == "N1"
+            else (DISTANCE_COLUMNS if variant == "B2" else B3_COLUMNS)
+        )
         fitted = estimator.named_steps["features"].named_transformers
         if booster.num_features() != len(fitted["raw"].selected_columns_) + len(expected):
-            raise ValueError(f"{variant} 原始列与分布距离列未完整进入模型")
-        extra["distance_features"] = distance_contract(
-            cfg.model.random_state, stratified=variant == "B3"
-        )
-        if variant == "B3":
+            raise ValueError(f"{variant} 原始列与附加列未完整进入模型")
+        if variant == "N1":
+            extra["density_features"] = density_contract(
+                cfg.model.random_state, frame.columns.tolist()
+            )
+        else:
+            extra["distance_features"] = distance_contract(
+                cfg.model.random_state, stratified=variant in ("B3", "B4"), adaptive=variant == "B4"
+            )
+        if variant in ("B3", "B4"):
             transform = fitted["distances"]
             extra["stratum_edges"] = transform.stratum_edges_.tolist()
             extra["local_support"] = transform.local_support_.tolist()
@@ -300,7 +319,7 @@ def _train_estimator(
     return estimator, {
         "boost_fit_params": params,
         "fit_device": actual,
-        "native_missing": variant in ("B1", "B2", "B3"),
+        "native_missing": variant in NATIVE_ARMS,
         **extra,
     }
 
@@ -356,18 +375,15 @@ def _fit(
     times.append(time.perf_counter() - start)
     model = ClassificationBaseline(final, threshold)
     probe = frame.loc[labels.groupby(labels, sort=False).head(32).index]
-    before = model.predict_proba(probe)
-    decision = model.predict(probe)
+    before, decision = model.predict_with_probability(probe)
     path = directory / "model.joblib"
     save_artifact(model, path)
     # 仅在本次写入后立刻读回，恢复路径永不加载其他运行的模型。
     loaded = load_artifact(path)
-    if not (
-        isinstance(loaded, ClassificationBaseline)
-        and loaded.threshold == threshold
-        and loaded.predict_proba(probe).equals(before)
-        and loaded.predict(probe).equals(decision)
-    ):
+    if not isinstance(loaded, ClassificationBaseline) or loaded.threshold != threshold:
+        raise ValueError("模型往返后的类型或阈值不一致")
+    after, restored = loaded.predict_with_probability(probe)
+    if not after.equals(before) or not restored.equals(decision):
         raise ValueError("模型往返后的概率或决策不一致")
     return loaded, {
         "variant": variant,
@@ -460,7 +476,7 @@ def _fold_records(
     loaded: FoldRecords = {}
     boost_params = boost_parameters(cfg) if cfg.ablation.boost else None
     forest_params = forest_parameters(cfg)
-    strata_values = frame[STRATIFY_COLUMN] if cfg.ablation.get("b3", False) else None
+    strata_values = frame[STRATIFY_COLUMN] if "B3" in variants_for(cfg.ablation) else None
     pending = []
     for name in variants_for(cfg.ablation):
         for fold in range(1, cfg.ablation.outer_folds + 1):
@@ -490,9 +506,7 @@ def _fold_records(
     if boost_params is not None:
         for fold in range(1, cfg.ablation.outer_folds + 1):
             completed = [
-                loaded[name, fold][1]
-                for name in ("A0", "B0", "B1", "B2", "B3")
-                if (name, fold) in loaded
+                loaded[name, fold][1] for name in ("A0", *BOOST_ARMS) if (name, fold) in loaded
             ]
             for info in completed[1:]:
                 if any(

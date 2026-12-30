@@ -73,6 +73,8 @@ def run_backtest(
         for v in (cost_fp, cost_fn)
     ):
         raise ValueError("演示罚分必须是非负有限数")
+    # 避免 NumPy 低精度标量把逐项累加也限制在原始精度。
+    cost_fp, cost_fn = float(cost_fp), float(cost_fn)
     if not scores.index.is_unique:
         raise ValueError("每辆车只能提供一项期初评分")
     for column in ("vehicle_id", "module"):

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +11,7 @@ import pandas as pd
 from omegaconf import DictConfig
 from pandas.io.common import get_handle
 
+from smart_maintenance.evaluate.metrics import require_real_input
 from smart_maintenance.utils.io import is_aps_header, validated_csv_header
 from smart_maintenance.utils.logging import get_logger
 
@@ -202,13 +203,28 @@ def _ved_temperature(frame: pd.DataFrame) -> pd.DataFrame:
     return result
 
 
+def _week_number(name: str) -> int | None:
+    matched = re.fullmatch(r"VED_(\d+)_week\.csv", name)
+    return int(matched[1]) if matched else None
+
+
+def validate_ved_week_names(names: Iterable[str]) -> None:
+    """相同文件名可跨分卷出现，不同文件名不能代表同一数字周号。"""
+    seen: dict[int, str] = {}
+    for name in names:
+        number = _week_number(name)
+        if number is not None and seen.setdefault(number, name) != name:
+            raise ValueError(f"VED 周号冲突: {seen[number]} 与 {name}")
+
+
 def load_ved_dynamic(dynamic_dir: str | Path, weeks: int | None = None) -> pd.DataFrame:
     """拼接 VED 解压后的周级 CSV (weeks 限制读取周数, 便于快速验证)."""
     def week_order(path: Path) -> tuple[bool, int, str]:
-        matched = re.fullmatch(r"VED_(\d+)_week\.csv", path.name)
-        return matched is None, int(matched[1]) if matched else 0, path.name
+        number = _week_number(path.name)
+        return number is None, number or 0, path.name
 
     files = sorted(Path(dynamic_dir).glob("VED_*_week.csv"), key=week_order)
+    validate_ved_week_names(path.name for path in files)
     if weeks is not None:
         if isinstance(weeks, bool) or not isinstance(weeks, int) or weeks < 1:
             raise ValueError("读取周数必须为正整数")
@@ -235,8 +251,12 @@ def ved_trip_samples(ved: pd.DataFrame) -> pd.DataFrame:
     """统一 VED 周表字段和单位，时间保留到毫秒。"""
     ved = _ved_temperature(ved)
     validate_columns(ved, ["VehId", "Trip", "Timestamp(ms)", *VED_SIGNALS])
+    for name in ("Timestamp(ms)", *VED_SIGNALS):
+        require_real_input(ved[name], name)
+    if ved["Timestamp(ms)"].isna().any() or ved["Vehicle Speed[km/h]"].isna().any():
+        raise ValueError("时间和车速不能缺失")
     trips = ved[["VehId", "Trip", *VED_SIGNALS]].rename(columns=VED_SIGNALS)
-    trips["t"] = ved["Timestamp(ms)"] / 1000.0
+    trips["t"] = ved["Timestamp(ms)"].astype(float) / 1000.0
     return trips
 
 

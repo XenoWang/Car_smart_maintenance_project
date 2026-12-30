@@ -9,10 +9,13 @@ import numpy as np
 import pandas as pd
 from omegaconf import OmegaConf
 
+from smart_maintenance.data.aps_features import histogram_features
 from smart_maintenance.data.loaders import load_aps_table
 from smart_maintenance.data.preprocessing import binarize_target
+from smart_maintenance.experiments.aps_distance import STRATIFY_COLUMN
 from smart_maintenance.experiments.aps_neighbors import neighborhood_rows
 from smart_maintenance.experiments.aps_report import (
+    NATIVE_ARMS,
     error_counts,
     joint_predictions,
     summarize,
@@ -23,6 +26,7 @@ from smart_maintenance.experiments.aps_store import (
     FOLD_FILES,
     REPORT_FILES,
     boost_parameters,
+    check_strata,
     digest_file,
     digest_object,
     forest_parameters,
@@ -35,7 +39,7 @@ from smart_maintenance.utils.io import load_json
 
 
 def _read_predictions(
-    directory: Path, arms: tuple[str, ...]
+    directory: Path, arms: tuple[str, ...], *, raw_frame: pd.DataFrame | None = None
 ) -> tuple[dict[str, Any], dict[str, pd.DataFrame], dict[str, Any]]:
     manifest = load_json(directory / "manifest.json")
     key = digest_object(manifest)
@@ -72,6 +76,11 @@ def _read_predictions(
         raise ValueError("预测表行号或折号与冻结划分不一致")
     tables: dict[str, pd.DataFrame] = {}
     results: dict[str, list[dict[str, Any]]] = {}
+    derived_missing = (
+        histogram_features(raw_frame).isna() if raw_frame is not None and "B3" in arms else None
+    )
+    if derived_missing is not None and raw_frame is not None and STRATIFY_COLUMN not in raw_frame:
+        raise ValueError(f"分层诊断缺少字段 {STRATIFY_COLUMN}")
     for arm in arms:
         folds = []
         results[arm] = []
@@ -96,6 +105,16 @@ def _read_predictions(
                 params,
                 forest_parameters(cfg),
             )
+            if raw_frame is not None and derived_missing is not None and arm in ("B3", "B4"):
+                check_strata(
+                    info, rows["label"], membership > 0, raw_frame[STRATIFY_COLUMN], derived_missing
+                )
+            if (
+                raw_frame is not None
+                and arm == "N1"
+                and info["density_features"]["required_raw"] != raw_frame.columns.tolist()
+            ):
+                raise ValueError("邻域密度字段顺序与本地训练表不符")
             folds.append(table)
             results[arm].append(info)
         tables[arm] = (
@@ -124,8 +143,8 @@ def _read_predictions(
 
 
 def _shape_profile(
-    path: Path,
-    expected_hash: str,
+    frame: pd.DataFrame,
+    labels: pd.Series,
     trial: pd.DataFrame,
     shared: pd.Series,
     limited: pd.Series,
@@ -133,13 +152,6 @@ def _shape_profile(
     cutoff: pd.Series,
     neighbors: bool = False,
 ) -> dict[str, Any]:
-    # 使用调用方指定的本地训练路径，绝不按旧清单内来自其他环境的路径打开文件。
-    if digest_file(path) != expected_hash:
-        raise ValueError("诊断用训练表与归档摘要不符")
-    frame = load_aps_table(path)
-    labels = binarize_target(frame.pop("class"))
-    if digest_file(path) != expected_hash or not np.array_equal(labels, trial["label"]):
-        raise ValueError("训练文件变化或标签与归档不一致")
     profile = shape_diagnostics(frame, labels, trial["fold"])
     profile["observed"] = frame.count(axis=1)
     profile["score"] = trial["probability"]
@@ -188,9 +200,15 @@ def _compare_distance(
     hard: pd.Series,
     *,
     b3: bool = False,
+    b4: bool = False,
+    raw_frame: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
-    candidates = ("B1", "B2", "B3") if b3 else ("B1", "B2")
-    manifest, trials, report = _read_predictions(directory.resolve(), ("A0", "A2", *candidates))
+    candidates: tuple[str, ...] = (
+        NATIVE_ARMS if b4 else (("B1", "B2", "B3") if b3 else ("B1", "B2"))
+    )
+    manifest, trials, report = _read_predictions(
+        directory.resolve(), ("A0", "A2", *candidates), raw_frame=raw_frame
+    )
     if any(manifest[key] != prior[key] for key in ("train_sha256", "splits_sha256")):
         raise ValueError("分布距离实验的训练表或划分不一致")
     for arm in ("A0", "A2"):
@@ -252,6 +270,7 @@ def compare_misses(
     test_path: Path | None = None,
     b2_run: Path | None = None,
     b3_run: Path | None = None,
+    b4_run: Path | None = None,
     neighbors: bool = False,
 ) -> dict[str, Any]:
     if neighbors and train_path is None:
@@ -309,6 +328,8 @@ def compare_misses(
     trial = trials["B1"]
     limited = summary["groups"]["B1"]["limited"]
     if not limited["feasible"]:
+        if train_path is not None or any(run is not None for run in (b2_run, b3_run, b4_run)):
+            raise ValueError("历史 B1 限误报阈值无解，无法定义困难子集或追加对照")
         result["joint"] = {"feasible": False}
         return result
     limits = trial["fold"].map({n: item["threshold"] for n, item in enumerate(limited["folds"], 1)})
@@ -324,13 +345,22 @@ def compare_misses(
         "recovered_ids": trial.loc[common & joint, "row_id"].tolist(),
         "remaining_ids": trial.loc[common & ~joint, "row_id"].tolist(),
     }
+    frame = None
     if train_path is not None:
         train_path = training_path(
             train_path, test_path or train_path.with_name("aps_failure_test_set.csv")
         )
+        if digest_file(train_path) != new["train_sha256"]:
+            raise ValueError("诊断用训练表与归档摘要不符")
+        frame = load_aps_table(train_path)
+        labels = binarize_target(frame.pop("class"))
+        if digest_file(train_path) != new["train_sha256"] or not np.array_equal(
+            labels, trial["label"]
+        ):
+            raise ValueError("训练文件变化或标签与归档不一致")
         result["shape_profile"] = _shape_profile(
-            train_path,
-            new["train_sha256"],
+            frame,
+            labels,
             trial,
             common,
             trial["probability"].ge(limits),
@@ -342,5 +372,7 @@ def compare_misses(
     if b2_run is not None:
         result["b2"] = _compare_distance(b2_run, new, trials, joint, hard)
     if b3_run is not None:
-        result["b3"] = _compare_distance(b3_run, new, trials, joint, hard, b3=True)
+        result["b3"] = _compare_distance(b3_run, new, trials, joint, hard, b3=True, raw_frame=frame)
+    if b4_run is not None:
+        result["b4"] = _compare_distance(b4_run, new, trials, joint, hard, b4=True, raw_frame=frame)
     return result

@@ -15,7 +15,7 @@ from omegaconf import OmegaConf
 from xgboost import XGBClassifier
 
 from smart_maintenance.experiments import aps_ablation as experiment
-from smart_maintenance.experiments import aps_joint
+from smart_maintenance.experiments import aps_diagnostics, aps_joint
 from smart_maintenance.experiments.aps_budget import choose_budget_threshold
 from smart_maintenance.experiments.aps_diagnostics import compare_misses
 from smart_maintenance.experiments.aps_report import _limited_comparison, summarize, write_report
@@ -315,12 +315,13 @@ def _check_b2(entry, cfg, reference, run, monkeypatch, original, capsys):
             experiment.preflight(armed, current)
 
 
-def test_infeasible_joint_does_not_erase_other_results(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["b3", "b4"])
+def test_infeasible_joint_does_not_erase_other_results(tmp_path, monkeypatch, mode):
     monkeypatch.setenv("MPLCONFIGDIR", str(tmp_path / "mpl"))
     opts = OmegaConf.create(
         {
             "boost": True,
-            "b3": True,
+            mode: True,
             "outer_folds": 2,
             "expected_train_rows": 4,
             "min_winning_folds": 2,
@@ -330,7 +331,10 @@ def test_infeasible_joint_does_not_erase_other_results(tmp_path, monkeypatch):
         }
     )
     tables, results, records = {}, {}, {}
-    for name in ("A0", "A2", "B1", "B2", "B3"):
+    arms = ("A0", "A2", "B1", "B2", "B3")
+    if mode == "b4":
+        arms = (*arms, "B4", "N1")
+    for name in arms:
         table = pd.DataFrame(
             {
                 "row_id": range(4),
@@ -342,6 +346,11 @@ def test_infeasible_joint_does_not_erase_other_results(tmp_path, monkeypatch):
                 "missing_fraction": 0.0,
             }
         )
+        # 内层各留出正例均得 0.9。B4 外层多一条同分负例，N1 少检一条正例。
+        if name == "B4":
+            table.loc[0, ["probability", "prediction"]] = [0.9, 1]
+        if name == "N1":
+            table.loc[1, ["probability", "prediction"]] = [0.2, 0]
         tables[name] = table
         results[name] = []
         for fold in (1, 2):
@@ -371,6 +380,7 @@ def test_infeasible_joint_does_not_erase_other_results(tmp_path, monkeypatch):
                 },
                 "_inner_oof": inner,
                 "distance_features": {"columns": ["d"]},
+                "density_features": {"columns": ["n"]},
             }
             results[name].append(info)
             records[name, fold] = (table[table.fold == fold], info)
@@ -380,10 +390,43 @@ def test_infeasible_joint_does_not_erase_other_results(tmp_path, monkeypatch):
     assert "B2" not in summary["eligible"]
     assert summary["groups"]["B3"]["joint"]["cost"] == 0
     assert "against_b2" not in summary["groups"]["B3"]["joint"]
+    if mode == "b4":
+        for name, errors in (("B4", (1, 0)), ("N1", (0, 1))):
+            joint = summary["groups"][name]["joint"]
+            assert (joint["fp"], joint["fn"]) == errors
+            assert not joint["within_limits"] and name not in summary["eligible"]
+            assert "against_b2" not in joint
+            assert joint["against_b3"]["cost_delta"] == (10 if name == "B4" else 500)
     write_report(tmp_path, summary, records)
     assert "| B2 | 共同报警 | — | — | — | 无可行阈值 |" in (tmp_path / "report.md").read_text(
         encoding="utf-8"
     )
+
+
+def test_infeasible_history_cannot_silently_skip_requested_diagnostics(tmp_path, monkeypatch):
+    table = pd.DataFrame({"row_id": [0, 1], "fold": 1, "label": [0, 1], "prediction": 0})
+    manifest = {"run_id": "fixture", "train_sha256": "same", "splits_sha256": "same"}
+    groups = {name: {"limited": {"feasible": False}} for name in ("B0", "B1")}
+
+    def archived(directory, arms):
+        assert directory == tmp_path
+        return manifest, dict.fromkeys(arms, table), {"groups": groups}
+
+    monkeypatch.setattr(aps_diagnostics, "_read_predictions", archived)
+    basic = compare_misses(tmp_path, tmp_path)
+    assert basic["joint"] == {"feasible": False} and basic["common_ids"] == [1]
+    for field in ("train_path", "b2_run", "b3_run", "b4_run"):
+        with pytest.raises(ValueError, match="历史 B1 限误报阈值无解"):
+            compare_misses(tmp_path, tmp_path, **{field: tmp_path / "unread"})
+
+
+def _reseal_fold(folder, info):
+    book = folder / "fold.json"
+    book.write_text(json.dumps(info), encoding="utf-8")
+    marker = folder / "complete.json"
+    seal = json.loads(marker.read_bytes())
+    seal["files"]["fold.json"] = hashlib.sha256(book.read_bytes()).hexdigest()
+    marker.write_text(json.dumps(seal), encoding="utf-8")
 
 
 def _check_b3(entry, cfg, reference, run, monkeypatch, original, capsys):
@@ -446,13 +489,96 @@ def _check_b3(entry, cfg, reference, run, monkeypatch, original, capsys):
         assert info["stratum_edges"] == [42, 42]
         assert info["local_support"] == [[[40, 0, 0], [10, 0, 0]]] * 7
         info["local_support"][0][1][0] += 1
-        book.write_text(json.dumps(info), encoding="utf-8")
-        marker = folder / "complete.json"
-        seal = json.loads(marker.read_bytes())
-        seal["files"]["fold.json"] = hashlib.sha256(book.read_bytes()).hexdigest()
-        marker.write_text(json.dumps(seal), encoding="utf-8")
+        _reseal_fold(folder, info)
         with pytest.raises(ValueError, match="有效样本数"):
             experiment.preflight(armed, current)
+        with pytest.raises(ValueError, match="有效样本数"):
+            compare_misses(reference, run, b3_run=current)
+        # 总数符合要求，但所有 aa_000 均为 42，不可能有一条落入中间层。
+        info["local_support"][0][1] = [9, 1, 0]
+        _reseal_fold(folder, info)
+        with pytest.raises(ValueError, match="有效样本数与外层训练部分不符"):
+            compare_misses(reference, run, train_path=Path(cfg.data.train_path), b3_run=current)
+
+
+def _check_b4(entry, cfg, reference, run, monkeypatch, original, capsys, data):
+    armed = cfg.copy()
+    root = Path(cfg.ablation.output_dir)
+    prior = set(root.iterdir())
+    widths = []
+
+    def track(self, X, y, **kwargs):
+        widths.append(X.shape[1])
+        return original(self, X, y, **kwargs)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(experiment, "load_experiment_config", lambda root: armed)
+        scope.setattr(XGBClassifier, "fit", track)
+        with pytest.raises(SystemExit, match="2"):
+            entry(["preflight", "--b4", "--b3"])
+        capsys.readouterr()
+        entry(["preflight", "--b4", "--device", "cpu"])
+        plan = json.loads(capsys.readouterr().out)
+        assert plan["total_fits"] == 42
+        assert plan["folds"][0]["pending"] == ["A0", "A2", "B1", "B2", "B3", "B4", "N1"]
+        entry(["compare", "--b4", "--device", "cpu"])
+        (current,) = set(root.iterdir()) - prior
+        assert experiment.compare(armed, current) == current
+        assert widths == [1] * 6 + [29] * 6 + [57] * 12 + [11] * 6
+        assert experiment.preflight(armed, current)["completed_variant_folds"] == 14
+        groups = json.loads((current / "summary.json").read_bytes())["groups"]
+        assert groups["B4"]["joint"]["against_b3"]["cost_delta"] == 0
+        capsys.readouterr()
+        entry(
+            [
+                "misses",
+                "--reference-run",
+                str(reference),
+                "--boost-run",
+                str(run),
+                "--b4-run",
+                str(current),
+                "--profile",
+            ]
+        )
+        audit = json.loads(capsys.readouterr().out)["b4"]
+        assert audit["b1_scores_reproduced"] and audit["b1_decisions_changed"] == 0
+        for arm, width in (("B4", 56), ("N1", 10)):
+            assert groups[arm]["added_selected"] == [width, width]
+            folder = current / arm / "fold-01"
+            model = joblib.load(folder / "model.joblib")
+            rows = pd.read_csv(folder / "predictions.csv", float_precision="round_trip")
+            probe = data.drop(columns="class").iloc[rows.row_id, ::-1]
+            assert model.predict(probe).tolist() == rows.prediction.tolist()
+            fitted = model.estimator.named_steps["features"].named_transformers
+            if arm == "B4":
+                assert set(fitted) == {"raw", "distances"} and fitted["distances"].adaptive
+            else:
+                assert set(fitted) == {"raw", "density"}
+                assert len(fitted["density"].reference_.positive) == 50
+            joint = groups[arm]["joint"]
+            observed = audit["outcomes"][f"{arm}_joint"]
+            assert (
+                sorted(observed["remaining_ids"] + observed["recovered_ids"]) == audit["cohort_ids"]
+            )
+            assert observed["within_limits"] == (
+                observed["fp"] <= groups["A2"]["fp"] and observed["fn"] <= groups["A2"]["fn"]
+            )
+            for name in ("A2", "B1", "B2", "B3"):
+                base = groups[name] if name == "A2" else groups[name]["joint"]
+                delta = joint[f"against_{name.lower()}"]
+                assert delta["fp_delta"] == observed["fp"] - base["fp"]
+                assert delta["fn_delta"] == observed["fn"] - base["fn"]
+        assert not Path(cfg.data.test_path).exists()
+        folder = current / "N1/fold-01"
+        info = json.loads((folder / "fold.json").read_bytes())
+        assert info["density_features"]["neighbors"] == [20, 100]
+        info["density_features"]["neighbors"] = [20, 99]
+        _reseal_fold(folder, info)
+        with pytest.raises(ValueError, match="邻域密度"):
+            experiment.preflight(armed, current)
+        with pytest.raises(ValueError, match="邻域密度"):
+            compare_misses(reference, run, b4_run=current)
 
 
 def test_boost_fold_weights_and_reproducible_miss_report(tmp_path, monkeypatch, capsys):
@@ -533,6 +659,7 @@ def test_boost_fold_weights_and_reproducible_miss_report(tmp_path, monkeypatch, 
     _reject_inconsistent_archives(cfg, reference, run)
     _check_b2(entry, cfg, reference, run, monkeypatch, original, capsys)
     _check_b3(entry, cfg, reference, run, monkeypatch, original, capsys)
+    _check_b4(entry, cfg, reference, run, monkeypatch, original, capsys, data)
     alias = path.parent / "copy.csv"
     alias.hardlink_to(path)
     with pytest.raises(ValueError, match="官方测试"):

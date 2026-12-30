@@ -376,6 +376,31 @@ def test_conflicting_ved_volumes_leave_all_weeks_untouched(
     assert {p.name: p.read_bytes() for p in dynamic.iterdir()} == old
 
 
+@pytest.mark.parametrize("cached_alias", [False, True])
+def test_ved_numeric_week_alias_blocks_batch_before_publication(
+    tmp_path: Path, cached_alias: bool
+) -> None:
+    data = tmp_path / "VED/Data"
+    data.mkdir(parents=True)
+    dynamic = data.parent / "DynamicData"
+    dynamic.mkdir()
+    old = {"VED_1_week.csv": b"old"}
+    if cached_alias:
+        old["VED_02_week.csv"] = b"same"
+    for name, body in old.items():
+        (dynamic / name).write_bytes(body)
+    # 不同拼法即使字节一致也会导致同一周被合并两次。
+    with py7zr.SevenZipFile(data / "VED_DynamicData_Part1.7z", "w") as archive:
+        archive.writestr(b"new", "VED_1_week.csv")
+        if not cached_alias:
+            archive.writestr(b"same", "VED_02_week.csv")
+    with py7zr.SevenZipFile(data / "VED_DynamicData_Part2.7z", "w") as archive:
+        archive.writestr(b"same", "VED_2_week.csv")
+    with pytest.raises(ValueError, match="周号冲突"):
+        download.extract_ved(data)
+    assert {path.name: path.read_bytes() for path in dynamic.iterdir()} == old
+
+
 def test_ved_directory_in_second_volume_blocks_all_replacements(tmp_path: Path) -> None:
     data = tmp_path / "VED/Data"
     _write_overlapping_weeks(data, b"week-A")

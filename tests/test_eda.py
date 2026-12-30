@@ -46,6 +46,22 @@ def test_vehicle_correlations_omit_numeric_target_and_excluded_column(
     assert correlation.loc["mileage", "fuel"] == pytest.approx(-1)
 
 
+def test_vehicle_eda_rejects_string_exclusion_before_reading(plots, monkeypatch) -> None:
+    from smart_maintenance import config
+    from smart_maintenance.data import loaders
+
+    cfg = config.load_config(["data=vehicle_maintenance"])
+    cfg.data.drop_columns = "Warranty_Expiry_Date"
+    monkeypatch.setattr(config, "load_config", lambda overrides: cfg)
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("invalid exclusions must stop the notebook before reading vehicle data")
+
+    monkeypatch.setattr(loaders, "load_vehicle_maintenance", unexpected_read)
+    with pytest.raises(ValueError, match="drop_columns"):
+        runpy.run_path(str(NOTEBOOKS / "01_eda_vehicle_maintenance.py"))
+
+
 def test_aps_eda_uses_training_sensors_only(plots, tmp_path: Path, monkeypatch, capsys) -> None:
     # 只提供训练文件。数值型标签会暴露直接选择全部数值列的错误。
     folder = tmp_path / "scania-aps"

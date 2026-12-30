@@ -172,6 +172,45 @@ def test_text_time_is_sorted_numerically() -> None:
     assert build_driving_features(trips).loc[1, "distance_km"] == pytest.approx(0.1)
 
 
+@pytest.mark.parametrize(
+    ("field", "values"),
+    [
+        ("t", [0j, 1 + 1j]),
+        ("speed_kmh", pd.to_timedelta([0, 1], unit="s")),
+        ("rpm", [800 + 1j, 900 + 2j]),
+        ("load", pd.Series([30, pd.Timestamp("2026-01-01")], dtype=object)),
+    ],
+)
+def test_direct_trip_features_reject_lossy_signal_casts(trip_signals, field, values) -> None:
+    trips = trip_signals.iloc[:2].copy()
+    trips[field] = values
+    with pytest.raises(ValueError, match="实数"):
+        build_driving_features(trips)
+
+
+def test_object_signals_keep_missing_values_and_observed_intervals() -> None:
+    raw = pd.DataFrame(
+        {
+            "VehId": 1,
+            "Trip": 1,
+            "Timestamp(ms)": ["0", "1000", "3000"],
+            "Vehicle Speed[km/h]": [0, 0, 36],
+            "Engine RPM[RPM]": pd.Series([800, pd.NA, 1000], dtype=object),
+            "Absolute Load[%]": pd.Series([pd.NA, 30, 50], dtype=object),
+            "OAT[DegC]": pd.Series([pd.NA, 2, 2], dtype=object),
+        }
+    )
+    trips = ved_trip_samples(raw)
+    assert trips["t"].tolist() == [0, 1, 3]
+    vehicle = build_driving_features(trips).loc[1]
+    # 只在首秒观测到区间起点转速，后两秒从静止匀加速到 10 m/s，行驶 10 米。
+    assert vehicle["distance_km"] == pytest.approx(0.01)
+    assert vehicle["idle_ratio"] == 1
+    assert vehicle["rpm_mean"] == 900
+    assert vehicle["load_mean"] == 40
+    assert pd.isna(vehicle["cold_start_ratio"])
+
+
 def test_missing_engine_signals_do_not_erase_other_vehicles(trip_signals: pd.DataFrame) -> None:
     trips = trip_signals.copy()
     for column in ("rpm", "load", "ambient_temp"):

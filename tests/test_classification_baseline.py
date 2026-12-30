@@ -402,6 +402,29 @@ def test_invalid_supervised_labels_preserve_the_previous_numeric_contract() -> N
         assert features.transform(probe)["numeric__sensor"].tolist() == [3.0]
 
 
+@pytest.mark.parametrize(
+    ("parameter", "message"),
+    [
+        ("missing_threshold", "缺失率阈值"),
+        ("min_variance", "方差下限"),
+        ("corr_threshold", "相关阈值"),
+    ],
+)
+@pytest.mark.parametrize("invalid", [True, False])
+def test_feature_thresholds_distinguish_booleans_from_numeric_endpoints(
+    parameter, message, invalid
+) -> None:
+    train = pd.DataFrame({"sensor": [0, 2, 4, 6]})
+    labels = pd.Series([0, 0, 1, 1])
+    options = {"missing_threshold": 0.5, "min_variance": 0.0, "corr_threshold": 0.9}
+    options[parameter] = int(invalid)
+    valid = BaselineFeatures(**options).fit(train, labels)
+    assert valid.transform(train)["numeric__sensor"].tolist() == [0, 2, 4, 6]
+    options[parameter] = invalid
+    with pytest.raises(ValueError, match=message):
+        BaselineFeatures(**options).fit(train, labels)
+
+
 def test_failed_refit_keeps_the_last_valid_feature_contract() -> None:
     # 5 和 20 是列标识，去掉全空列后 20 对应位置 0。
     data = pd.DataFrame({5: [np.nan] * 4, 20: [2.0, 4.0, 6.0, 8.0]})

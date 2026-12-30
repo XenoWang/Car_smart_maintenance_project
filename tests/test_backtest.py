@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -109,6 +110,30 @@ def test_odometer_accepts_numeric_text_without_coercing_time_or_complex_values(
     ):
         with pytest.raises(ValueError, match="里程表读数"):
             run_backtest(events.assign(odometer=invalid), schedules, scores, policy)
+
+
+def test_half_precision_weights_preserve_one_point_at_2048(policy: PolicyConfig) -> None:
+    events = pd.DataFrame(
+        {
+            "vehicle_id": "v",
+            "module": "example",
+            "date": ["2026-01-01", "2026-01-02"],
+            "odometer": [0, 10000],
+            "is_breakdown": [0, 1],
+        }
+    )
+    schedules = (ModuleSchedule("example", 10000, 12),)
+    # 首次提前保养罚 2048，恰好到期的故障再罚 1。半精度累计会丢掉最后一分。
+    result = run_backtest(
+        events,
+        schedules,
+        pd.Series({"v": 0.5}),
+        policy,
+        cost_fp=np.float16(2048),
+        cost_fn=np.float16(1),
+    )
+    assert float(result.cost_base) == float(result.cost_policy) == 2049
+    assert result.n_breakdowns_base == result.n_breakdowns_policy == 1
 
 
 def test_backtest_rejects_complex_and_masked_breakdown_flags(policy: PolicyConfig) -> None:
